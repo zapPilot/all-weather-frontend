@@ -130,9 +130,9 @@ const formatAmount = (raw, decimals) =>
 const shortAddress = (address) =>
   `${address.slice(0, 6)}...${address.slice(-4)}`;
 
-// The sponsored path is the default on every network, but Thirdweb has rejected
-// large exit batches before. Point at the toggle when the failure came from the
-// paymaster or bundler rather than from the batch itself.
+// Direct mode is the default (see below), so this only fires for users who
+// turned it off and then hit a paymaster/bundler rejection on the sponsored
+// path. Point them back at the toggle rather than at the batch itself.
 const sponsorshipHint = (error, directMode) => {
   if (directMode) return "";
   return classifyEmergencyExitBatchError(error) ===
@@ -252,11 +252,14 @@ export default function AaExit() {
   const [gasPayer, setGasPayer] = useState(null);
   const [sharedAssets, setSharedAssets] = useState([]);
   const [retrying, setRetrying] = useState(null);
-  // Who pays for gas. Off means a sponsored Thirdweb UserOperation; on means a
-  // plain admin -> AA.executeBatch transaction out of the admin EOA's own ETH.
-  // Deliberately not persisted: a forgotten toggle quietly spends the admin's
-  // balance, so every visit re-decides.
-  const [directMode, setDirectMode] = useState(false);
+  // Who pays for gas. On means a plain admin -> AA.executeBatch transaction
+  // out of the admin EOA's own ETH; off means a sponsored Thirdweb
+  // UserOperation. Direct is the default: this page exists to get funds out
+  // when the sponsored path cannot be trusted (paymaster policy has rejected
+  // large exit batches before, and a Thirdweb outage must not strand the
+  // exit), and the gas cost is shown before signing. Deliberately not
+  // persisted: every visit and chain switch returns to the direct default.
+  const [directMode, setDirectMode] = useState(true);
   // Populated only when the single combined batch fails preflight: the exit then
   // becomes a manual pick-and-try instead of an automatic isolation run.
   const [selectedUnitIds, setSelectedUnitIds] = useState(null);
@@ -294,6 +297,12 @@ export default function AaExit() {
 
   const chainMetadata = useMemo(() => {
     if (!activeChain) return null;
+    // Prefer our own chain definition: it carries the env RPC override, so
+    // exit reads/simulations/receipt polling do not depend on Thirdweb's RPC
+    // endpoint. The wallet's chain object has no rpc override and would send
+    // that traffic to rpc.thirdweb.com.
+    const ownChain = CHAIN_ID_TO_CHAIN[activeChain.id];
+    if (ownChain) return ownChain;
     return activeChain.name
       ? activeChain
       : { ...activeChain, name: CHAIN_ID_TO_CHAIN_STRING[activeChain.id] };
@@ -369,7 +378,7 @@ export default function AaExit() {
   }, []);
 
   useEffect(() => {
-    setDirectMode(false);
+    setDirectMode(true);
   }, [chainMetadata?.id]);
 
   const restorePendingUserOp = useCallback(
@@ -1825,7 +1834,7 @@ export default function AaExit() {
                     <Text type="secondary" className="block text-xs mt-1">
                       {directMode
                         ? `Every call goes out as one admin → AA.executeBatch transaction, bypassing the Thirdweb bundler and its paymaster policy. ${AA_EXIT_GAS_PAYER_NOTE}`
-                        : "Off: the exit is submitted as a sponsored Thirdweb UserOperation, so the paymaster covers gas. Turn this on if sponsorship is rejected or the bundler will not take the batch."}
+                        : "Off: the exit is submitted as a sponsored Thirdweb UserOperation, so the paymaster covers gas but the batch depends on Thirdweb's bundler and sponsorship policy. Direct mode is the default; turn it back on if sponsorship is rejected."}
                     </Text>
                   </div>
                   <Switch
