@@ -2,7 +2,11 @@
 // one chain, using only operations that cannot be priced wrong — unstake so the
 // position becomes transferable, then a plain ERC20/ERC721 transfer. No swaps,
 // no remove-liquidity, no price lookups on the principal path, so a depegged or
-// unpriceable token cannot block the exit.
+// unpriceable token cannot block the exit. The default scan is the safe path:
+// reward claims are NOT attempted (unclaimed rewards stay in the protocols for
+// the user to claim later from their own wallet), and the $1 exit fee is not
+// part of the exit batches at all — it is returned separately and submitted
+// best-effort after the principal has moved, so it can never revert the exit.
 import { ethers } from "ethers";
 import {
   encode,
@@ -1620,13 +1624,13 @@ export async function diagnoseAaBatchFailure(args) {
 }
 
 /**
- * One atomic batch, dry-run once. Splitting a failing batch is deliberately not
- * attempted: the calldata fixes its amounts at scan time, so a first batch that
- * moves a balance leaves the amounts in every later batch too large to execute —
- * automatic splitting produced batches that each passed a probe and then reverted
- * on chain. A batch that cannot pass preflight is handed back for the caller to
- * narrow by hand (`selectedUnitIds`), with `triageAaExitUnits` to tell an item
- * that is broken on its own apart from items that only clash together.
+ * One atomic batch, dry-run once. A batch that cannot pass preflight is NOT
+ * split into pre-planned sub-batches (scan-time amounts would go stale as
+ * earlier batches move balances) and NOT handed back for manual selection:
+ * it returns `autoIsolate`, and the caller submits each unit on its own via
+ * runAaExitGroups, where every group is re-preflighted against live balances
+ * and rebuilt before signing. `selectedUnitIds` remains for tests/callers
+ * that deliberately narrow the set.
  */
 export async function planAaExitBatches({
   groups,
@@ -1654,10 +1658,14 @@ export async function planAaExitBatches({
     await probe(materialized);
     return { batches: [{ units, groups: materialized }], probeCount: 1 };
   } catch (error) {
+    // No manual pick-and-try: the caller falls back to submitting each unit
+    // on its own (runAaExitGroups with combinedAllowed: false), where every
+    // group gets a fresh preflight against live balances, a broken item is
+    // skipped with its reason, and the rest still exit.
     return {
       batches: [],
       probeCount: 1,
-      needsSelection: true,
+      autoIsolate: true,
       fullBatchError: exitPreflightError(error),
     };
   }
@@ -1741,11 +1749,10 @@ export async function buildNativeGroup({
 }
 
 /**
- * Everything the wallet can hand over on this chain, in the order it should go.
- * Protocol claims live inside their own groups, so reward transfers follow all
- * of them. The fee sits ahead of the sweeps: a single stablecoin transfer is the
- * least likely line to fail, and a blacklisted airdrop token reverting a sweep
- * chunk then cannot strand it. Native goes last by convention.
+ * Everything the wallet can hand over on this chain, in the order it should go:
+ * protocol positions (unstake + transfer, no reward claims), loose wallet
+ * tokens, native ETH last. The $1 fee is returned separately as feeGroup and
+ * never rides in these groups.
  */
 export async function scanAaExit({
   owner,
@@ -1767,7 +1774,11 @@ export async function scanAaExit({
     protocols,
     owner,
     recipient,
-    level: 0,
+    // Safe default: level 1 skips the reward-claim leg entirely. Unstake +
+    // transfer is the whole exit; unclaimed rewards stay behind for the user
+    // (or their AI) to claim later, instead of a flaky claim reverting the
+    // batch that carries the principal.
+    level: 1,
     updateProgress,
     onProtocolScanned: ({ protocol, completed, total, found, failed }) =>
       emitProgress(onScanProgress, {
@@ -1851,12 +1862,17 @@ export async function scanAaExit({
     feePlan = await clampFeeToChainBalance(feePlan, { owner, chainName });
   }
 
-  // Rewards are intentionally NOT stored as their own isolation group. They are
-  // materialized later from whichever protocol units survive UserOp probing.
+  // No claimed-rewards group: the safe scan never claims, so there is nothing
+  // to materialize. materializeExitCandidate stays for compatibility with
+  // level-0 groups built elsewhere.
   const groups = [...protocolGroups];
 
+  // The fee is deliberately NOT an exit group. Its amount stays reserved out
+  // of the wallet sweep (buildWalletSweepGroups subtracts it), and the caller
+  // submits feeGroup separately, best-effort, only after principal has moved.
+  // A fee failure then strands at most ~$1 in the AA — it can never revert or
+  // block the exit itself.
   const feeGroup = buildFeeGroup({ feePlan, chainMetadata });
-  if (feeGroup) groups.push(feeGroup);
 
   if (walletScanError) {
     groups.push(walletScanFailureGroup(walletScanError));
@@ -1889,15 +1905,12 @@ export async function scanAaExit({
 
   // Nothing to hand over means nothing to charge for — otherwise a wallet whose
   // only asset is under a dollar would pay the fee and receive nothing
-  const movesSomething = groups.some(
-    (group) => group.kind !== "fee" && group.txns.length > 0,
-  );
+  const movesSomething = groups.some((group) => group.txns.length > 0);
   if (!movesSomething) {
     return {
-      groups: groups.filter(
-        (group) => group.kind !== "fee" && group.buildError,
-      ),
+      groups: groups.filter((group) => group.buildError),
       feePlan: null,
+      feeGroup: null,
       walletScanError,
       walletTokenSnapshot,
       walletTokenCacheInfo,
@@ -1909,6 +1922,7 @@ export async function scanAaExit({
   return {
     groups,
     feePlan,
+    feeGroup,
     walletScanError,
     walletTokenSnapshot,
     walletTokenCacheInfo,
@@ -1918,9 +1932,10 @@ export async function scanAaExit({
   };
 }
 
-// 0: as built. 1: rebuilt without the claim leg (protocols only). 2: the same
-// transactions, one per userOp. Fee and native are a single transaction each, so
-// splitting them would change nothing.
+// 0: with claim leg (legacy/manual rebuilds only). 1: no claim leg — the safe
+// default the scan builds. 2: the same transactions, one per submission. Fee
+// and native are a single transaction each, so splitting them would change
+// nothing.
 const NEXT_LEVEL = {
   protocol: { 0: 1, 1: 2 },
   rewards: { 0: 2 },
@@ -2733,7 +2748,7 @@ export async function runAaExitGroups({
           groups: live,
         };
       }
-      if (outcome === "pre-submit-failed") {
+      if (outcome === "pre-submit-failed" && executable.length === 1) {
         markAll("failed", {
           error: error.message,
           transactionHash: error.transactionHash,
@@ -2745,6 +2760,10 @@ export async function runAaExitGroups({
           groups: live,
         };
       }
+      // "fallback" and multi-group "pre-submit-failed" both mean the combined
+      // batch moved nothing (never submitted, or reverted atomically), so
+      // isolating per group is safe and automatic — the user never has to
+      // pick items by hand.
       await onFallback?.(error);
       markAll("pending", { error: undefined });
     }

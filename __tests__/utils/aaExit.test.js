@@ -884,12 +884,41 @@ describe("runAaExitGroups", () => {
           "Admin wallet 0xabc holds 0.0 ETH on Arbitrum but this transaction needs at least 0.0002 ETH",
         ),
       ),
+      continueOnPreSubmitFailure: true,
     });
     const result = await harness.promise;
 
-    expect(result.status).toBe("pre-submit-failed");
+    // combined attempt + one isolated attempt per group, each failing with
+    // the real reason rather than "unknown"
+    expect(harness.sendBatchTransaction).toHaveBeenCalledTimes(3);
+    expect(result.status).toBe("completed-with-groups");
     expect(harness.statuses.p0.status).toBe("failed");
     expect(harness.statuses.p0.error).includes("needs at least 0.0002 ETH");
+    expect(harness.statuses.p1.status).toBe("failed");
+  });
+
+  it("isolates automatically when the combined batch fails pre-submit, skipping only the broken item", async () => {
+    let call = 0;
+    const harness = runner({
+      groups: groupsOf({}, {}, {}),
+      send: (calls, callbacks) => {
+        call += 1;
+        // combined batch, then p0 alone: both hit the broken item
+        if (call <= 2) {
+          callbacks.onError(notSubmitted("simulation reverted: gauge dead"));
+        } else {
+          callbacks.onSuccess({ transactionHash: "0xok" });
+        }
+      },
+      continueOnPreSubmitFailure: true,
+    });
+    const result = await harness.promise;
+
+    expect(result.status).toBe("completed-with-groups");
+    expect(harness.statuses.p0.status).toBe("failed");
+    expect(harness.statuses.p0.error).includes("gauge dead");
+    expect(harness.statuses.p1.status).toBe("success");
+    expect(harness.statuses.p2.status).toBe("success");
   });
 
   it("keeps a submitted-but-unconfirmed failure unknown", async () => {
@@ -2213,7 +2242,7 @@ describe("AA UserOp probing, planning and triage", () => {
     expect(probe).toHaveBeenCalledTimes(1);
     expect(plan.batches).toHaveLength(1);
     expect(plan.batches[0].units).toHaveLength(20);
-    expect(plan.needsSelection).toBeUndefined();
+    expect(plan.autoIsolate).toBeUndefined();
     expect(onProbe.mock.calls[0][0]).toEqual({
       probeCount: 1,
       candidateCount: 20,
@@ -2223,7 +2252,7 @@ describe("AA UserOp probing, planning and triage", () => {
   // Splitting produced batches that each passed a probe taken from the same
   // starting state and then reverted on chain, because the first batch moved a
   // balance the later ones still asked for.
-  it("hands a failing batch back for manual selection instead of splitting it", async () => {
+  it("flags a failing batch for automatic per-item isolation, never manual selection", async () => {
     const groups = Array.from({ length: 20 }, (_, index) => probeGroup(index));
     const probe = vi.fn(async (candidateGroups) => {
       if (idsOf(candidateGroups).includes("p7"))
@@ -2239,7 +2268,7 @@ describe("AA UserOp probing, planning and triage", () => {
 
     expect(probe).toHaveBeenCalledTimes(1);
     expect(plan.batches).toEqual([]);
-    expect(plan.needsSelection).toBe(true);
+    expect(plan.autoIsolate).toBe(true);
     expect(plan.fullBatchError).toBe("ERC20: transfer amount exceeds balance");
   });
 
@@ -2313,6 +2342,28 @@ describe("AA UserOp probing, planning and triage", () => {
       },
     ]);
     expect(triage.filter((item) => item.aloneOk)).toHaveLength(3);
+  });
+
+  it("materializes no claimed-rewards group from safe (level 1) groups", async () => {
+    const groups = [
+      probeGroup(0, {
+        level: 1,
+        rewardBalances: [
+          { address: USDC_ARB, balance: ethers.BigNumber.from(100) },
+        ],
+      }),
+    ];
+    const plan = await planAaExitBatches({
+      groups,
+      chainMetadata: arbitrum,
+      recipient: RECIPIENT,
+      probe: vi.fn(async () => {}),
+    });
+    expect(
+      plan.batches[0].groups.find(
+        (group) => group.uniqueId === "claimed-rewards",
+      ),
+    ).toBeUndefined();
   });
 
   it("rebuilds claimed rewards from the producers in the batch only", async () => {
