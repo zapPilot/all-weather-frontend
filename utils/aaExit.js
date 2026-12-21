@@ -2299,6 +2299,29 @@ export const readAaExitAdminGasBalance = async ({
 export const AA_EXIT_GAS_PAYER_NOTE =
   "Gas for a direct exit comes from the admin wallet, not the smart wallet — ETH held inside the smart wallet and Thirdweb credits cannot pay for it.";
 
+/**
+ * Direct mode is the default on all three chains (Arbitrum / Base / Optimism
+ * share this exact logic; only the chain id, RPC and held positions differ),
+ * so by default the admin EOA pays gas in its own ETH and no paymaster is
+ * involved. That strands one common case completely: in-app-wallet users
+ * whose admin holds no ETH on the chain — every item fails before submission
+ * and gets skipped, so nothing ever moves. The same goes for a
+ * counterfactual (undeployed) smart account, which direct mode cannot call
+ * at all. Both failures are provably pre-submission (nothing reached the
+ * network), so the same calls can safely be retried as a sponsored
+ * UserOperation where the Thirdweb paymaster covers gas. Anything that may
+ * have been submitted, was rejected by the user, or failed for a
+ * position-specific reason (simulation revert etc.) must NOT fall back:
+ * resending could double-exit, override the user's rejection, or just
+ * re-fail item by item behind extra signature prompts.
+ */
+export const shouldFallbackToSponsoredAaExit = (error) =>
+  error instanceof AaExitSubmissionError &&
+  error.submitted === false &&
+  /top up that address|insufficient funds|requires the smart account to be deployed/i.test(
+    error.message || "",
+  );
+
 const chainLabelOf = (chainMetadata) =>
   chainMetadata?.name || `chain ${chainMetadata?.id ?? "unknown"}`;
 

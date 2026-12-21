@@ -35,6 +35,7 @@ import {
   selectFeeToken,
   sendAaExitBatch,
   sendAaExitBatchDirect,
+  shouldFallbackToSponsoredAaExit,
   sweptAddressesOf,
   triageAaExitUnits,
   usdToTokenRawFloor,
@@ -785,6 +786,59 @@ describe("nextExitLevel", () => {
     expect(nextExitLevel({ kind: "rewards", level: 0 })).toBe(2);
     expect(nextExitLevel({ kind: "fee", level: 0 })).toBeNull();
     expect(nextExitLevel({ kind: "native", level: 0 })).toBeNull();
+  });
+});
+
+describe("shouldFallbackToSponsoredAaExit", () => {
+  const directFailure = (message, submitted = false) =>
+    new AaExitSubmissionError(new Error(message), {
+      stage: "preparing",
+      submitted,
+    });
+
+  it("falls back when the admin holds no ETH for direct gas", () => {
+    expect(
+      shouldFallbackToSponsoredAaExit(
+        directFailure(
+          "Admin wallet 0x1111 holds 0 ETH on Base but this transaction needs at least 0.001 ETH. Top up that address.",
+        ),
+      ),
+    ).toBe(true);
+    expect(
+      shouldFallbackToSponsoredAaExit(
+        directFailure("insufficient funds for gas * price + value"),
+      ),
+    ).toBe(true);
+  });
+
+  it("falls back when the smart account is not deployed yet", () => {
+    expect(
+      shouldFallbackToSponsoredAaExit(
+        directFailure(
+          "AA Exit direct mode requires the smart account to be deployed on this chain",
+        ),
+      ),
+    ).toBe(true);
+  });
+
+  it("never falls back once anything may have been submitted", () => {
+    expect(
+      shouldFallbackToSponsoredAaExit(
+        directFailure("insufficient funds", true),
+      ),
+    ).toBe(false);
+  });
+
+  it("does not fall back for position failures or plain errors", () => {
+    expect(
+      shouldFallbackToSponsoredAaExit(
+        directFailure("execution reverted: blacklisted"),
+      ),
+    ).toBe(false);
+    expect(
+      shouldFallbackToSponsoredAaExit(new Error("insufficient funds")),
+    ).toBe(false);
+    expect(shouldFallbackToSponsoredAaExit(null)).toBe(false);
   });
 });
 

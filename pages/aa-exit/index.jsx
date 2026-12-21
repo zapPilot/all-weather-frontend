@@ -60,6 +60,7 @@ import {
   scanAaExit,
   sendAaExitBatch,
   sendAaExitBatchDirect,
+  shouldFallbackToSponsoredAaExit,
   transactionHashFromAaExitUserOpError,
   waitForPendingAaExitDirectTransaction,
   waitForPendingAaExitUserOp,
@@ -218,7 +219,7 @@ const buildHandoffText = ({
     "",
     "What happened: positions were unstaked only where staking made them non-transferable, then sent as raw LP / receipt / NFT tokens plus loose ERC20s and native ETH. No swaps, no remove-liquidity, no reward claims were attempted — unclaimed rewards remain in the protocols.",
     "",
-    "Next steps are mine: ask my own AI to help unwind/swap/claim from my EOA, or simply leave the tokens as they are. Nothing here needs urgent action.",
+    "Next steps are mine, depending on what I want: convert back to fiat, keep investing safely, unwind/swap/claim, or simply leave the tokens as they are. I can paste this summary to my own AI and ask it to walk me through the steps one at a time from my EOA. Nothing here needs urgent action, and I should verify every address and contract myself before signing anything.",
     "",
     "Important: if I log in with Google/Telegram/X/passkey (in-app wallet) instead of my own external wallet, my admin key is held by Thirdweb. While Thirdweb is alive I should export that key or add my own EOA as a second admin, otherwise a Thirdweb shutdown could freeze anything left in the AA wallet.",
   );
@@ -391,13 +392,32 @@ export default function AaExit() {
               }, expected ${chainMetadata?.id ?? "unknown"}`,
             );
           }
-          result = await sendAaExitBatchDirect({
-            transactions,
-            adminAccount,
-            chainMetadata,
-            expectedSmartAccountAddress: account?.address,
-            onStage: callbacks.onStage,
-          });
+          try {
+            result = await sendAaExitBatchDirect({
+              transactions,
+              adminAccount,
+              chainMetadata,
+              expectedSmartAccountAddress: account?.address,
+              onStage: callbacks.onStage,
+            });
+          } catch (directError) {
+            // Admin holds no ETH on this chain (typical for in-app-wallet
+            // users) or the smart account is not deployed yet: the direct
+            // attempt provably submitted nothing, so retry the same calls
+            // sponsored — the paymaster covers gas. If that also fails, its
+            // error is the one reported and the item is skipped while the
+            // rest of the exit continues.
+            if (!shouldFallbackToSponsoredAaExit(directError)) {
+              throw directError;
+            }
+            result = await sendAaExitBatch({
+              transactions,
+              adminAccount,
+              chainMetadata,
+              expectedSmartAccountAddress: account?.address,
+              onStage: callbacks.onStage,
+            });
+          }
         } else {
           result = await sendAaExitBatch({
             transactions,
@@ -1995,7 +2015,7 @@ export default function AaExit() {
                     <Text strong>Direct mode — admin wallet pays gas</Text>
                     <Text type="secondary" className="block text-xs mt-1">
                       {directMode
-                        ? `Every call goes out as one admin → AA.executeBatch transaction, bypassing the Thirdweb bundler and its paymaster policy. ${AA_EXIT_GAS_PAYER_NOTE}`
+                        ? `Every call goes out as one admin → AA.executeBatch transaction, bypassing the Thirdweb bundler and its paymaster policy. ${AA_EXIT_GAS_PAYER_NOTE} If the admin wallet holds no ETH on this chain, the same calls are retried automatically as a sponsored UserOperation so the paymaster covers gas instead of the exit getting stuck.`
                         : "Off: the exit is submitted as a sponsored Thirdweb UserOperation, so the paymaster covers gas but the batch depends on Thirdweb's bundler and sponsorship policy. Direct mode is the default; turn it back on if sponsorship is rejected."}
                     </Text>
                   </div>
@@ -2354,9 +2374,10 @@ export default function AaExit() {
               <Paragraph type="secondary">
                 Everything that could move now sits in your own wallet as raw
                 LP / receipt / NFT tokens. This page does no swaps and no
-                unwinding on purpose. Copy the summary below to your own AI
-                for help with the next steps, or just leave the tokens as
-                they are.
+                unwinding on purpose. From here it is your call: convert back
+                to fiat, keep investing safely, or just leave the tokens as
+                they are. Copy the summary below to your own AI and ask it to
+                walk you through whichever path you choose, step by step.
               </Paragraph>
               <Input.TextArea
                 readOnly
