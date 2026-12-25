@@ -3,8 +3,8 @@
 // position becomes transferable, then a plain ERC20/ERC721 transfer. No swaps,
 // no remove-liquidity, no price lookups on the principal path, so a depegged or
 // unpriceable token cannot block the exit. The default scan is the safe path:
-// reward claims are NOT attempted (unclaimed rewards stay in the protocols for
-// the user to claim later from their own wallet), and the $1 exit fee is not
+// reward claims are NOT attempted (unclaimed rewards stay in the protocols,
+// credited to the AA wallet, so claiming them later still needs the AA), and the $1 exit fee is not
 // part of the exit batches at all — it is returned separately and submitted
 // best-effort after the principal has moved, so it can never revert the exit.
 import { ethers } from "ethers";
@@ -661,6 +661,14 @@ export const clearAaExitWalletTokenCache = () => {
   clearStoragePrefix(AA_EXIT_PREFLIGHT_STORAGE_PREFIX);
 };
 
+/**
+ * Forget cached on-chain balances once an exit has been submitted. The token
+ * list may stay cached — re-reading balances is what stops a later scan from
+ * rebuilding transfers for tokens that already left the wallet.
+ */
+export const clearAaExitPreflightCache = () =>
+  clearStoragePrefix(AA_EXIT_PREFLIGHT_STORAGE_PREFIX);
+
 export const clearAaExitWalletTokenMemoryCache = () => {
   aaExitWalletTokenCache.clear();
   aaExitWalletTokenRequests.clear();
@@ -820,6 +828,42 @@ const rawAmountOf = (token) => {
 const exitPreflightError = (error) =>
   error?.error?.message || error?.reason || error?.message || String(error);
 
+// An RPC that is down or rate-limiting says nothing about the token. ethers v5
+// wraps every failed eth_call as CALL_EXCEPTION, so the cause chain has to be read
+// to tell "this token refuses to move" from "nobody answered".
+export const isTransientRpcError = (error) => {
+  const seen = new Set();
+  let current = error;
+  while (current && typeof current === "object" && !seen.has(current)) {
+    seen.add(current);
+    if (
+      ["TIMEOUT", "NETWORK_ERROR"].includes(current.code) ||
+      current.status === 429 ||
+      current.status >= 500 ||
+      /\b429\b|rate.?limit|too many requests|timeout|timed out|missing response|failed to fetch|could not detect network/i.test(
+        current.message || "",
+      )
+    ) {
+      return true;
+    }
+    current = current.cause || current.error;
+  }
+  return false;
+};
+
+const callWithRetry = async (rpc, request, retryDelayMs) => {
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      return await rpc.call(request);
+    } catch (error) {
+      if (attempt >= 2 || !isTransientRpcError(error)) throw error;
+      await new Promise((resolve) =>
+        setTimeout(resolve, retryDelayMs * 2 ** attempt),
+      );
+    }
+  }
+};
+
 // The transfer simulation is run from the wallet to the destination, and tokens
 // exist that reject specific recipients, so a snapshot is only valid for the pair
 // it was taken with.
@@ -889,6 +933,7 @@ const applyStoredPreflight = (cached, candidates) => ({
     },
   ),
   untransferableTokens: cached.untransferableTokens,
+  uncheckedTokens: [],
 });
 
 export async function preflightWalletTokens({
@@ -900,6 +945,7 @@ export async function preflightWalletTokens({
   provider,
   onTokenScanned = noop,
   useCache = false,
+  retryDelayMs = 500,
 }) {
   const rpc = provider || PROVIDER(chainName);
   const candidates = new Map();
@@ -938,10 +984,14 @@ export async function preflightWalletTokens({
   const results = await Promise.all(
     candidateEntries.map(async ([address, token]) => {
       try {
-        const balanceResult = await rpc.call({
-          to: address,
-          data: ERC20_EXIT_INTERFACE.encodeFunctionData("balanceOf", [owner]),
-        });
+        const balanceResult = await callWithRetry(
+          rpc,
+          {
+            to: address,
+            data: ERC20_EXIT_INTERFACE.encodeFunctionData("balanceOf", [owner]),
+          },
+          retryDelayMs,
+        );
         const [balance] = ERC20_EXIT_INTERFACE.decodeFunctionResult(
           "balanceOf",
           balanceResult,
@@ -957,14 +1007,18 @@ export async function preflightWalletTokens({
           return null;
         }
 
-        const transferResult = await rpc.call({
-          from: owner,
-          to: address,
-          data: ERC20_EXIT_INTERFACE.encodeFunctionData("transfer", [
-            recipient,
-            balance,
-          ]),
-        });
+        const transferResult = await callWithRetry(
+          rpc,
+          {
+            from: owner,
+            to: address,
+            data: ERC20_EXIT_INTERFACE.encodeFunctionData("transfer", [
+              recipient,
+              balance,
+            ]),
+          },
+          retryDelayMs,
+        );
         // Some legacy ERC20s return no data on success. When a token does return
         // the standard bool, false is still a failed transfer even without a
         // revert and must not be admitted to the atomic batch.
@@ -998,7 +1052,7 @@ export async function preflightWalletTokens({
           error,
         );
         const result = {
-          untransferable: {
+          [isTransientRpcError(error) ? "unchecked" : "untransferable"]: {
             address,
             symbol: token?.optimized_symbol || token?.symbol || "Unknown token",
             reason: exitPreflightError(error),
@@ -1023,8 +1077,14 @@ export async function preflightWalletTokens({
     untransferableTokens: results
       .filter((result) => result?.untransferable)
       .map((result) => result.untransferable),
+    // Never reached a verdict: must be reported as left behind, not as blocked
+    // by the token, and must not be cached as if it were an answer
+    uncheckedTokens: results
+      .filter((result) => result?.unchecked)
+      .map((result) => result.unchecked),
   };
-  if (cacheKey) storeAaExitPreflight(cacheKey, fingerprint, preflighted);
+  if (cacheKey && preflighted.uncheckedTokens.length === 0)
+    storeAaExitPreflight(cacheKey, fingerprint, preflighted);
   return preflighted;
 }
 
@@ -1330,6 +1390,17 @@ export function walletScanFailureGroup(error) {
     buildError: `Could not list wallet tokens (${
       error?.message || error
     }). Loose tokens were left behind — retry this row once the API recovers.`,
+  };
+}
+
+export function uncheckedTokensGroup(tokens) {
+  return {
+    ...walletScanFailureGroup(null),
+    uniqueId: "wallet-tokens-unchecked",
+    label: `Unchecked wallet tokens (${tokens.length})`,
+    buildError: `The RPC did not answer for ${tokens
+      .map((token) => token.symbol)
+      .join(", ")}. They are still in the smart wallet — retry to scan again.`,
   };
 }
 
@@ -1743,8 +1814,20 @@ export async function buildNativeGroup({
       buildError: null,
     };
   } catch (error) {
-    logger.warn("AA Exit: could not read native balance, skipping it", error);
-    return null;
+    logger.warn("AA Exit: could not read native balance", error);
+    // A row, not silence: otherwise the chain would read as fully exited with
+    // ETH still sitting in the smart wallet
+    return {
+      kind: "native",
+      uniqueId: "native",
+      label: "Native ETH",
+      level: 0,
+      dependent: false,
+      txns: [],
+      buildError: `Could not read the native ETH balance (${exitPreflightError(
+        error,
+      )}). Any ETH was left behind — retry to scan again.`,
+    };
   }
 }
 
@@ -1821,6 +1904,7 @@ export async function scanAaExit({
   const walletTokenSnapshot = walletScanError ? null : walletTokens;
 
   let untransferableTokens = [];
+  let uncheckedTokens = [];
   if (!walletScanError) {
     const preflight = await preflightWalletTokens({
       walletTokens,
@@ -1853,6 +1937,7 @@ export async function scanAaExit({
     });
     walletTokens = preflight.walletTokens;
     untransferableTokens = preflight.untransferableTokens;
+    uncheckedTokens = preflight.uncheckedTokens;
   }
 
   let feePlan = walletScanError
@@ -1888,6 +1973,10 @@ export async function scanAaExit({
     );
   }
 
+  if (uncheckedTokens.length > 0) {
+    groups.push(uncheckedTokensGroup(uncheckedTokens));
+  }
+
   emitProgress(onScanProgress, { stage: "native" });
   const nativeGroup = await buildNativeGroup({
     owner,
@@ -1897,10 +1986,12 @@ export async function scanAaExit({
   });
   if (nativeGroup) {
     groups.push(nativeGroup);
-    emitProgress(onScanProgress, {
-      stage: "native",
-      found: { kind: "native", id: "native", label: "Native ETH" },
-    });
+    if (!nativeGroup.buildError) {
+      emitProgress(onScanProgress, {
+        stage: "native",
+        found: { kind: "native", id: "native", label: "Native ETH" },
+      });
+    }
   }
 
   // Nothing to hand over means nothing to charge for — otherwise a wallet whose
@@ -1946,6 +2037,19 @@ const NEXT_LEVEL = {
 
 export const nextExitLevel = (group) =>
   NEXT_LEVEL[group.kind]?.[group.level] ?? null;
+
+/**
+ * Whether everything the scan found has actually left the wallet. Judged from the
+ * groups rather than from the statuses alone: a group that never built, or one a
+ * stopped run never got to, has no status at all and must still count as left
+ * behind — "Done" is what tells a user it is safe to walk away.
+ */
+export const isAaExitComplete = (groups, statuses) =>
+  groups.every(
+    (group) =>
+      !group.buildError &&
+      (statuses[group.uniqueId] === "success" || group.txns.length === 0),
+  );
 
 export const LEVEL_LABEL = { 0: null, 1: "no-claim", 2: "split" };
 
@@ -2427,7 +2531,7 @@ export async function sendAaExitBatchDirect({
       throw new Error(
         `This batch needs ${gas.toLocaleString(
           "en-US",
-        )} gas, above the 25,600,000 safety limit. Send the items one at a time instead, or untick some of them and dry-run again.`,
+        )} gas, above the 25,600,000 safety limit. Send the items one at a time instead.`,
       );
     }
     const [adminBalance, gasPrice] = await Promise.all([
@@ -2796,7 +2900,8 @@ export async function runAaExitGroups({
     const txns = group.txns.flat(Infinity);
     let sent = 0;
     let lastError = null;
-    for (const txn of txns) {
+    const unsent = [];
+    for (const [index, txn] of txns.entries()) {
       updateGroup(group.uniqueId, {
         status: "sending",
         level: group.level,
@@ -2804,9 +2909,9 @@ export async function runAaExitGroups({
       });
       try {
         await submitGroups([txn], [group], {
-          transactionIndex: sent,
+          transactionIndex: index,
           transactionCount: txns.length,
-          batchIndex: sent,
+          batchIndex: index,
           batchCount: txns.length,
         });
         sent += 1;
@@ -2841,7 +2946,8 @@ export async function runAaExitGroups({
             total: txns.length,
           };
         }
-        if (outcome === "pre-submit-failed") {
+        // One token that will not move must not hold back the ones after it
+        if (outcome === "pre-submit-failed" && group.dependent) {
           return {
             stop: true,
             status: "pre-submit-failed",
@@ -2852,10 +2958,15 @@ export async function runAaExitGroups({
           };
         }
         lastError = error;
+        unsent.push(txn);
         // the rest of a dependent chain cannot run without this step
         if (group.dependent) break;
       }
     }
+    // A retry must only carry what is still in the wallet: re-sending a transfer
+    // that already landed can never succeed. Dependent chains are rebuilt from
+    // fresh balances instead.
+    if (!group.dependent && unsent.length > 0) group.txns = unsent;
     return { sent, total: txns.length, error: lastError };
   };
 
@@ -2978,7 +3089,12 @@ export async function runAaExitGroups({
           transactionHash: error?.transactionHash,
         };
       }
-      if (outcome === "pre-submit-failed") {
+      const next = nextExitLevel(slot);
+      // Nothing moved, so independent transfers can go out one by one: a single
+      // bad token then costs itself, not the whole chunk it was packed with
+      const canSplit =
+        !slot.dependent && next === 2 && slot.txns.flat(Infinity).length > 1;
+      if (outcome === "pre-submit-failed" && !canSplit) {
         slot.status = "failed";
         updateGroup(slot.uniqueId, {
           status: "failed",
@@ -2997,7 +3113,6 @@ export async function runAaExitGroups({
             };
       }
 
-      const next = nextExitLevel(slot);
       if (next === null) {
         slot.status = "failed";
         updateGroup(slot.uniqueId, {

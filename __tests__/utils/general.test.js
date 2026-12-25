@@ -15,7 +15,10 @@ describe("CHAIN_ID_TO_CHAIN rpc overrides", () => {
       "NEXT_PUBLIC_ARBITRUM_RPC_PROVIDER_URL",
       "https://arb.example/rpc",
     );
-    vi.stubEnv("NEXT_PUBLIC_OPTIMISM_RPC_PROVIDER_URL", "https://op.example/rpc");
+    vi.stubEnv(
+      "NEXT_PUBLIC_OPTIMISM_RPC_PROVIDER_URL",
+      "https://op.example/rpc",
+    );
     vi.resetModules();
     const { CHAIN_ID_TO_CHAIN } = await import("../../utils/general.js");
     expect(CHAIN_ID_TO_CHAIN[8453].rpc).toBe("https://base.example/rpc");

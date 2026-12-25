@@ -42,11 +42,13 @@ import {
   aaExitPendingUserOpStorageKey,
   buildClaimedRewardsGroup,
   buildProtocolGroups,
+  clearAaExitPreflightCache,
   clearPendingAaExitDirectTransaction,
   clearPendingAaExitUserOp,
   createPendingAaExitDirectTransaction,
   createPendingAaExitUserOp,
   executeAaExitPlan,
+  isAaExitComplete,
   isAaExitUserOpReceiptFailure,
   isPendingAaExitUserOpDead,
   materializeExitCandidate,
@@ -77,7 +79,10 @@ const { Title, Text, Paragraph } = Typography;
 
 const CHAIN_LABEL = { arbitrum: "Arbitrum", base: "Base", op: "Optimism" };
 
-const RECIPIENT_STORAGE_KEY = "aa-exit-recipient:v1";
+// Keyed by smart wallet (same address on all three chains). A device-wide key
+// would prefill one wallet's destination while exiting another wallet.
+const recipientStorageKey = (address) =>
+  `aa-exit-recipient:v2:${(address || "").toLowerCase()}`;
 const chainStatusStorageKey = (address) =>
   `aa-exit-chain-status:v1:${(address || "").toLowerCase()}`;
 
@@ -190,7 +195,9 @@ const buildHandoffText = ({
     const entry = chainStatus[chain];
     lines.push(
       `- ${CHAIN_LABEL[chain]}: ${
-        entry ? CHAIN_STATUS_LABEL[entry.status] || entry.status : "not done yet"
+        entry
+          ? CHAIN_STATUS_LABEL[entry.status] || entry.status
+          : "not done yet"
       }${entry?.summary ? ` (${entry.summary})` : ""}`,
     );
   }
@@ -213,11 +220,14 @@ const buildHandoffText = ({
     );
   }
   if (feeStatus === "failed") {
-    lines.push("", "The ~$1 exit fee could not be transferred and stayed in the AA wallet.");
+    lines.push(
+      "",
+      "The ~$1 exit fee could not be transferred and stayed in the AA wallet.",
+    );
   }
   lines.push(
     "",
-    "What happened: positions were unstaked only where staking made them non-transferable, then sent as raw LP / receipt / NFT tokens plus loose ERC20s and native ETH. No swaps, no remove-liquidity, no reward claims were attempted — unclaimed rewards remain in the protocols.",
+    "What happened: positions were unstaked only where staking made them non-transferable, then sent as raw LP / receipt / NFT tokens plus loose ERC20s and native ETH. No swaps, no remove-liquidity, no reward claims were attempted — unclaimed rewards remain in the protocols, credited to the AA wallet address. Claiming them later has to be done from the AA wallet, not from my EOA.",
     "",
     "Next steps are mine, depending on what I want: convert back to fiat, keep investing safely, unwind/swap/claim, or simply leave the tokens as they are. I can paste this summary to my own AI and ask it to walk me through the steps one at a time from my EOA. Nothing here needs urgent action, and I should verify every address and contract myself before signing anything.",
     "",
@@ -226,7 +236,13 @@ const buildHandoffText = ({
   return lines.join("\n");
 };
 
-function ResultRow({ row, explorerUrl, smartAccountAddress, onRetry, disabled }) {
+function ResultRow({
+  row,
+  explorerUrl,
+  smartAccountAddress,
+  onRetry,
+  disabled,
+}) {
   const tag = KIND_TAG[row.kind] || KIND_TAG.protocol;
   return (
     <div className="flex items-start justify-between gap-3 py-2 border-b border-gray-100 last:border-0">
@@ -587,49 +603,54 @@ export default function AaExit() {
     restorePendingUserOp,
   ]);
 
+  // Another smart wallet means another owner: drop the previous destination, then
+  // restore the one this wallet used on an earlier chain or visit.
+  useEffect(() => {
+    if (!account?.address) return;
+    const stored = readStoredJson(recipientStorageKey(account.address));
+    const restored = !!stored && ethers.utils.isAddress(stored);
+    setRecipientTouched(restored);
+    setRecipient(restored ? stored : "");
+  }, [account?.address]);
+
   // useAdminWallet falls back to the active wallet when there is no admin, which
   // would prefill the smart wallet's own address — the one address this must not
   // send to
   useEffect(() => {
-    if (recipientTouched) return;
-    // a recipient remembered from an earlier chain/visit wins over the prefill
-    const stored = readStoredJson(RECIPIENT_STORAGE_KEY);
+    if (recipientTouched || !account?.address) return;
+    const stored = readStoredJson(recipientStorageKey(account.address));
     if (stored && ethers.utils.isAddress(stored)) return;
     const adminAddress = adminWallet?.getAccount()?.address;
     if (
       adminAddress &&
-      adminAddress.toLowerCase() !== account?.address?.toLowerCase()
+      adminAddress.toLowerCase() !== account.address.toLowerCase()
     ) {
       setRecipient(adminAddress);
     }
   }, [adminWallet, account?.address, recipientTouched]);
 
-  // The recipient is the same EOA on all three chains: remember it across
-  // chain switches and visits so it is typed once.
-  useEffect(() => {
-    const stored = readStoredJson(RECIPIENT_STORAGE_KEY);
-    if (stored && ethers.utils.isAddress(stored)) {
-      setRecipientTouched(true);
-      setRecipient(stored);
+  // Remembered only when the user confirms holding its keys, so a mistyped
+  // address is never restored on the next chain
+  const handleConfirm = (checked) => {
+    setConfirmed(checked);
+    if (!checked || !account?.address || !ethers.utils.isAddress(recipient)) {
+      return;
     }
-  }, []);
-
-  useEffect(() => {
-    if (recipient && ethers.utils.isAddress(recipient)) {
-      try {
-        window.localStorage.setItem(
-          RECIPIENT_STORAGE_KEY,
-          JSON.stringify(recipient),
-        );
-      } catch {
-        // storage unavailable: the address simply will not persist
-      }
+    try {
+      window.localStorage.setItem(
+        recipientStorageKey(account.address),
+        JSON.stringify(recipient),
+      );
+    } catch {
+      // storage unavailable: the address simply will not persist
     }
-  }, [recipient]);
+  };
 
   useEffect(() => {
     if (!account?.address) return;
-    setChainStatus(readStoredJson(chainStatusStorageKey(account.address)) || {});
+    setChainStatus(
+      readStoredJson(chainStatusStorageKey(account.address)) || {},
+    );
   }, [account?.address]);
 
   const recordChainStatus = useCallback(
@@ -656,7 +677,7 @@ export default function AaExit() {
 
   useEffect(() => {
     setConfirmed(false);
-  }, [recipient]);
+  }, [recipient, account?.address]);
 
   const recipientError =
     recipient.length > 0 &&
@@ -696,6 +717,34 @@ export default function AaExit() {
     );
   }, []);
 
+  const finishRun = useCallback(
+    (status) => {
+      if (
+        status === "cancelled" ||
+        status === "unknown" ||
+        status === "submitted"
+      ) {
+        setPhase(status);
+        return;
+      }
+      const done = isAaExitComplete(groupsRef.current, statusRef.current);
+      const summary = groupsRef.current
+        .filter((group) => group.txns.length > 0 || group.buildError)
+        .map(
+          (group) =>
+            `${group.label}: ${
+              group.buildError
+                ? "failed"
+                : statusRef.current[group.uniqueId] || "pending"
+            }`,
+        )
+        .join("; ");
+      recordChainStatus(done ? "done" : "partial", summary);
+      setPhase(done ? "done" : "partial");
+    },
+    [recordChainStatus],
+  );
+
   const handleBatchStage = useCallback(
     (event) => {
       setSubmissionStage(event.stage || "");
@@ -707,6 +756,12 @@ export default function AaExit() {
         `userOpHash=${event.userOpHash || "none"}`,
         `transactionHash=${event.transactionHash || "none"}`,
       );
+
+      // Balances are about to change, so the next scan must not trust the
+      // cached ones
+      if (event.stage === "submitting" || event.stage === "submitted") {
+        clearAaExitPreflightCache();
+      }
 
       if (
         (event.stage === "submitting" || event.stage === "submitted") &&
@@ -926,7 +981,8 @@ export default function AaExit() {
   useEffect(() => {
     if (
       !pendingUserOp ||
-      phase !== "submitted" ||
+      phase === "running" ||
+      phase === "scanning" ||
       pendingUserOp.chainId !== chainMetadata?.id
     ) {
       return undefined;
@@ -962,27 +1018,18 @@ export default function AaExit() {
             transactionHash: receipt.transactionHash,
           }),
         );
-        const hadCurrentRows = Object.keys(statusRef.current).length > 0;
-        const nextStatuses = { ...statusRef.current };
-        pendingUserOp.groupIds.forEach((uniqueId) => {
-          nextStatuses[uniqueId] = recoveredRowStatus;
-        });
-        const stalled = Object.values(nextStatuses).some(
-          (status) => status === "failed" || status === "partial",
-        );
         setPendingUserOp(null);
         setRecoveredSubmission({
           status: "confirmed",
           userOpHash: pendingUserOp.userOpHash,
           transactionHash: receipt.transactionHash,
         });
-        setPhase(
-          hadCurrentRows
-            ? stalled || pendingUserOp.batchIndex < pendingUserOp.batchCount - 1
-              ? "partial"
-              : "done"
-            : "idle",
-        );
+        if (pendingUserOp.groupIds.includes("exit-fee")) {
+          setFeeStatus(recoveredRowStatus === "success" ? "success" : "failed");
+        }
+        // Without rows (a reload) there is nothing to judge completeness from
+        if (groupsRef.current.length > 0) finishRun("recovered");
+        else setPhase("idle");
       } catch (error) {
         if (cancelled) return;
         if (isAaExitUserOpReceiptFailure(error)) {
@@ -1007,9 +1054,11 @@ export default function AaExit() {
             userOpHash: pendingUserOp.userOpHash,
             transactionHash,
           });
-          setPhase(
-            Object.keys(statusRef.current).length > 0 ? "partial" : "idle",
-          );
+          if (pendingUserOp.groupIds.includes("exit-fee")) {
+            setFeeStatus("failed");
+          }
+          if (groupsRef.current.length > 0) finishRun("recovered");
+          else setPhase("idle");
           return;
         }
         logger.warn(
@@ -1027,12 +1076,13 @@ export default function AaExit() {
       cancelled = true;
       if (retryTimer) window.clearTimeout(retryTimer);
     };
-  }, [chainMetadata, pendingUserOp, phase, updateGroup]);
+  }, [chainMetadata, finishRun, pendingUserOp, phase, updateGroup]);
 
   useEffect(() => {
     if (
       !pendingDirectTransaction ||
-      (phase !== "submitted" && phase !== "unknown") ||
+      phase === "running" ||
+      phase === "scanning" ||
       pendingDirectTransaction.chainId !== chainMetadata?.id
     ) {
       return undefined;
@@ -1073,28 +1123,17 @@ export default function AaExit() {
             transactionHash: pendingDirectTransaction.transactionHash,
           }),
         );
-        const hadCurrentRows = Object.keys(statusRef.current).length > 0;
-        const nextStatuses = { ...statusRef.current };
-        pendingDirectTransaction.groupIds.forEach((uniqueId) => {
-          nextStatuses[uniqueId] = recoveredRowStatus;
-        });
-        const stalled = Object.values(nextStatuses).some(
-          (status) => status === "failed" || status === "partial",
-        );
         setPendingDirectTransaction(null);
         setRecoveredSubmission({
           status: receiptReverted ? "direct-failed" : "direct-confirmed",
           transactionHash: pendingDirectTransaction.transactionHash,
         });
-        setPhase(
-          hadCurrentRows
-            ? stalled ||
-              pendingDirectTransaction.batchIndex <
-                pendingDirectTransaction.batchCount - 1
-              ? "partial"
-              : "done"
-            : "idle",
-        );
+        if (pendingDirectTransaction.groupIds.includes("exit-fee")) {
+          setFeeStatus(recoveredRowStatus === "success" ? "success" : "failed");
+        }
+        // Without rows (a reload) there is nothing to judge completeness from
+        if (groupsRef.current.length > 0) finishRun("recovered");
+        else setPhase("idle");
       } catch (error) {
         if (cancelled) return;
         logger.warn(
@@ -1112,7 +1151,7 @@ export default function AaExit() {
       cancelled = true;
       if (retryTimer) window.clearTimeout(retryTimer);
     };
-  }, [chainMetadata, pendingDirectTransaction, phase, updateGroup]);
+  }, [chainMetadata, finishRun, pendingDirectTransaction, phase, updateGroup]);
 
   const updateScanProgress = useCallback((event) => {
     setScanProgress((current) => {
@@ -1267,15 +1306,13 @@ export default function AaExit() {
   );
 
   const applyPreparedPlan = useCallback(
-    (
-      {
-        result,
-        plan,
-        recipient: plannedRecipient,
-        directMode: plannedDirectMode,
-        gasPayer,
-      },
-    ) => {
+    ({
+      result,
+      plan,
+      recipient: plannedRecipient,
+      directMode: plannedDirectMode,
+      gasPayer,
+    }) => {
       setGasPayer(gasPayer || null);
       groupsRef.current = result.groups;
       planRef.current = plan;
@@ -1317,12 +1354,8 @@ export default function AaExit() {
           forceRefreshWalletTokens: forceRefresh,
         });
         applyPreparedPlan(prepared);
-        if (
-          prepared.result.groups.every(
-            (group) => group.buildError || group.txns.length === 0,
-          ) &&
-          !prepared.result.walletScanError
-        ) {
+        // A group that failed to build is not "nothing": it could not be read
+        if (prepared.result.groups.length === 0) {
           recordChainStatus("empty", "Nothing transferable found.");
         }
         setPhase("ready");
@@ -1344,33 +1377,6 @@ export default function AaExit() {
       chainName,
       recordChainStatus,
     ],
-  );
-
-  const finishRun = useCallback(
-    (status) => {
-      if (
-        status === "cancelled" ||
-        status === "unknown" ||
-        status === "submitted"
-      ) {
-        setPhase(status);
-        return;
-      }
-      const stalled = Object.values(statusRef.current).some(
-        (rowStatus) => rowStatus === "failed" || rowStatus === "partial",
-      );
-      const done = !stalled;
-      const summary = groupsRef.current
-        .filter((group) => group.txns.length > 0 || group.buildError)
-        .map(
-          (group) =>
-            `${group.label}: ${statusRef.current[group.uniqueId] || group.status || "pending"}`,
-        )
-        .join("; ");
-      recordChainStatus(done ? "done" : "partial", summary);
-      setPhase(done ? "done" : "partial");
-    },
-    [recordChainStatus],
   );
 
   // Prepared calldata embeds the recipient, so an edited destination or a flipped
@@ -1491,7 +1497,11 @@ export default function AaExit() {
       return result;
     }
     if (result.status === "blocked-pending") return result;
-    groupsRef.current = result.groups || groupsRef.current;
+    // Rows that never built were not part of the run but are still left behind
+    groupsRef.current = [
+      ...(result.groups || units),
+      ...groupsRef.current.filter((group) => group.buildError),
+    ];
     if (
       result.status !== "cancelled" &&
       result.status !== "unknown" &&
@@ -1591,6 +1601,11 @@ export default function AaExit() {
         (group) => group.uniqueId === uniqueId,
       );
       if (!slot) return;
+      // There is nothing to resend for a row that was never read: read it again
+      if (slot.buildError) {
+        await handleScan({ forceRefresh: true });
+        return;
+      }
       setRetrying(uniqueId);
       try {
         // rebuilt from fresh balances, so a row whose transactions actually
@@ -1647,6 +1662,7 @@ export default function AaExit() {
     },
     [
       attemptFee,
+      handleScan,
       rebuildGroup,
       withSubmissionLock,
       sendExitBatchTransaction,
@@ -1725,9 +1741,10 @@ export default function AaExit() {
             </Paragraph>
             <Paragraph type="secondary" className="mb-0">
               Nothing is unwound and no rewards are claimed: liquidity stays
-              liquidity, unclaimed rewards stay in the protocols. You receive
-              the LP and receipt tokens themselves and unwind them yourself
-              on each
+              liquidity, and unclaimed rewards stay in the protocols, credited
+              to your smart wallet — claim them first if they matter to you,
+              because your own wallet cannot claim them later. You receive the
+              LP and receipt tokens themselves and unwind them yourself on each
               protocol&apos;s own site. Only positions you actually hold
               something in are included, so a protocol you never entered costs
               nothing.
@@ -1738,9 +1755,9 @@ export default function AaExit() {
             <Card title="Exit all three chains">
               <Paragraph type="secondary" className="mb-3">
                 Your smart wallet can hold assets on Arbitrum, Base and
-                Optimism. Exit each chain to the same destination wallet —
-                the address is remembered, and progress below is saved on
-                this device.
+                Optimism. Exit each chain to the same destination wallet — the
+                address is remembered, and progress below is saved on this
+                device.
               </Paragraph>
               <div className="flex flex-col gap-2">
                 {AA_EXIT_CHAINS.map((chain) => {
@@ -1774,7 +1791,9 @@ export default function AaExit() {
                         size="small"
                         disabled={isCurrent || busy}
                         onClick={() =>
-                          switchChain(CHAIN_ID_TO_CHAIN[AA_EXIT_CHAIN_IDS[chain]])
+                          switchChain(
+                            CHAIN_ID_TO_CHAIN[AA_EXIT_CHAIN_IDS[chain]],
+                          )
                         }
                       >
                         {entry ? "Re-check" : "Go"}
@@ -2073,7 +2092,7 @@ export default function AaExit() {
                 className="mt-3"
                 checked={confirmed}
                 disabled={busy}
-                onChange={(event) => setConfirmed(event.target.checked)}
+                onChange={(event) => handleConfirm(event.target.checked)}
               >
                 <span className="text-sm">
                   I confirm this is a wallet I hold the keys to, not an exchange
@@ -2090,11 +2109,11 @@ export default function AaExit() {
                       ? "Destination changed — no new wallet scan needed"
                       : "Submission mode changed — no new wallet scan needed"
                   }
-                  description="Reconfirm the address, then use the Exit button below. The existing wallet-token snapshot will be reused and the exact batch will be dry-run again before signing."
+                  description="Reconfirm the address, then use the Exit button below, or scan again if you have already exited. The exact batch is dry-run again before signing."
                 />
               )}
               <div className="mt-3 flex items-center gap-2 flex-wrap">
-                {!exitPlanStale && (
+                {(!exitPlanStale || phase !== "ready") && (
                   <>
                     <Button
                       type="primary"
@@ -2329,7 +2348,9 @@ export default function AaExit() {
                     row={row}
                     explorerUrl={explorerUrl}
                     smartAccountAddress={account.address}
-                    disabled={busy || retrying !== null}
+                    disabled={
+                      busy || retrying !== null || !confirmed || exitPlanStale
+                    }
                     onRetry={() => handleRetry(row.uniqueId)}
                   />
                 ))}
@@ -2358,13 +2379,13 @@ export default function AaExit() {
               </div>
 
               <Paragraph type="secondary" className="text-xs mt-2 mb-0">
-                Exit first tries one combined batch. If that cannot pass its
-                dry run — or fails before anything moves — it automatically
-                sends each item on its own, then transaction by transaction,
-                skipping anything that still fails and reporting it below.
-                Reward claims are never attempted: unclaimed rewards stay in
-                the protocols for you to claim later. Amounts are fixed when
-                you scan, so a little dust can stay behind.
+                Exit first tries one combined batch. If that cannot pass its dry
+                run — or fails before anything moves — it automatically sends
+                each item on its own, then transaction by transaction, skipping
+                anything that still fails and reporting it below. Reward claims
+                are never attempted: unclaimed rewards stay in the protocols,
+                credited to the smart wallet. Amounts are fixed when you scan,
+                so a little dust can stay behind.
               </Paragraph>
             </Card>
           )}
@@ -2372,12 +2393,12 @@ export default function AaExit() {
           {showHandoff && (
             <Card title="Handoff — what happens next">
               <Paragraph type="secondary">
-                Everything that could move now sits in your own wallet as raw
-                LP / receipt / NFT tokens. This page does no swaps and no
-                unwinding on purpose. From here it is your call: convert back
-                to fiat, keep investing safely, or just leave the tokens as
-                they are. Copy the summary below to your own AI and ask it to
-                walk you through whichever path you choose, step by step.
+                Everything that could move now sits in your own wallet as raw LP
+                / receipt / NFT tokens. This page does no swaps and no unwinding
+                on purpose. From here it is your call: convert back to fiat,
+                keep investing safely, or just leave the tokens as they are.
+                Copy the summary below to your own AI and ask it to walk you
+                through whichever path you choose, step by step.
               </Paragraph>
               <Input.TextArea
                 readOnly

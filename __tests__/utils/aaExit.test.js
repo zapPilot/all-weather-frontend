@@ -16,7 +16,9 @@ import {
   collectExitProtocols,
   createPendingAaExitDirectTransaction,
   aaExitPendingUserOpAction,
+  clearAaExitPreflightCache,
   clearAaExitWalletTokenCache,
+  isAaExitComplete,
   createPendingAaExitUserOp,
   debankChainCode,
   executeAaExitPlan,
@@ -608,6 +610,97 @@ describe("preflightWalletTokens", () => {
   });
 });
 
+describe("preflightWalletTokens when the RPC misbehaves", () => {
+  const OWNER = "0xd33668a245da0D1d00e9e651F93939da09B4Fd9d";
+  // ethers v5 reports any failed eth_call as CALL_EXCEPTION with the real cause
+  // nested underneath
+  const rateLimited = () =>
+    Object.assign(new Error("missing revert data in call exception"), {
+      code: "CALL_EXCEPTION",
+      error: Object.assign(new Error("bad response"), {
+        code: "SERVER_ERROR",
+        status: 429,
+      }),
+    });
+  const balanceOf = (amount) =>
+    ethers.utils.defaultAbiCoder.encode(["uint256"], [amount]);
+  const preflight = (provider) =>
+    preflightWalletTokens({
+      walletTokens: [token({ id: USDC_ARB, price: 1, amount: "7" })],
+      owner: OWNER,
+      recipient: RECIPIENT,
+      chainName: "arbitrum",
+      provider,
+      useCache: true,
+      retryDelayMs: 0,
+    });
+
+  beforeEach(() => clearAaExitWalletTokenCache());
+
+  it("retries instead of leaving the token behind", async () => {
+    const call = vi
+      .fn()
+      .mockRejectedValueOnce(rateLimited())
+      .mockResolvedValueOnce(balanceOf(7))
+      .mockResolvedValueOnce("0x");
+    const result = await preflight({ call });
+
+    expect(result.walletTokens).toHaveLength(1);
+    expect(result.uncheckedTokens).toEqual([]);
+  });
+
+  it("reports a silent RPC as unchecked, not untransferable, and never caches it", async () => {
+    const result = await preflight({
+      call: vi.fn().mockRejectedValue(rateLimited()),
+    });
+    expect(result.untransferableTokens).toEqual([]);
+    expect(result.uncheckedTokens).toHaveLength(1);
+
+    const call = vi
+      .fn()
+      .mockResolvedValueOnce(balanceOf(7))
+      .mockResolvedValueOnce("0x");
+    expect((await preflight({ call })).walletTokens).toHaveLength(1);
+  });
+
+  it("re-reads balances after an exit was submitted", async () => {
+    const first = vi
+      .fn()
+      .mockResolvedValueOnce(balanceOf(7))
+      .mockResolvedValueOnce("0x");
+    await preflight({ call: first });
+    clearAaExitPreflightCache();
+
+    const result = await preflight({
+      call: vi.fn().mockResolvedValueOnce(balanceOf(0)),
+    });
+    expect(result.walletTokens).toEqual([]);
+  });
+});
+
+describe("isAaExitComplete", () => {
+  const group = (uniqueId, rest) => ({
+    uniqueId,
+    txns: ["txn"],
+    buildError: null,
+    ...rest,
+  });
+
+  it("is done only when every group left the wallet", () => {
+    const statuses = { a: "success" };
+    expect(isAaExitComplete([group("a")], statuses)).toBe(true);
+    // never sent, e.g. the run stopped before reaching it
+    expect(isAaExitComplete([group("a"), group("b")], statuses)).toBe(false);
+    // could not even be read
+    expect(
+      isAaExitComplete(
+        [group("a"), group("b", { txns: [], buildError: "RPC down" })],
+        statuses,
+      ),
+    ).toBe(false);
+  });
+});
+
 describe("buildWalletSweepGroups", () => {
   const base = { chainMetadata: arbitrum, recipient: RECIPIENT };
 
@@ -1037,6 +1130,46 @@ describe("runAaExitGroups", () => {
       expect(result.status).toBe(status);
       expect(harness.sendBatchTransaction).toHaveBeenCalledTimes(2);
       expect(harness.statuses.p2).toBeUndefined();
+    });
+
+    // Loose tokens travel in chunks of ten: one that will not move must not
+    // strand the other nine
+    it("splits a failing token chunk and leaves only the broken token behind", async () => {
+      const harness = runner({
+        groups: groupsOf({
+          kind: "sweep",
+          dependent: false,
+          txns: ["ok-1", "bad", "ok-2"],
+        }),
+        combinedAllowed: false,
+        continueOnPreSubmitFailure: true,
+        send: (calls, callbacks) =>
+          calls.includes("bad")
+            ? callbacks.onError(notSubmitted("token paused"))
+            : callbacks.onSuccess({ transactionHash: "0xok" }),
+      });
+      const result = await harness.promise;
+
+      expect(
+        harness.sendBatchTransaction.mock.calls.map(([calls]) => calls),
+      ).toEqual([["ok-1", "bad", "ok-2"], ["ok-1"], ["bad"], ["ok-2"]]);
+      expect(harness.statuses.p0.status).toBe("partial");
+      expect(harness.statuses.p0.error).includes("token paused");
+      // a retry carries only what is still in the wallet
+      expect(result.groups[0].txns).toEqual(["bad"]);
+    });
+
+    it("never splits a dependent unstake -> transfer chain on a dry-run failure", async () => {
+      const harness = runner({
+        groups: groupsOf({ level: 1, txns: ["unstake", "transfer"] }),
+        combinedAllowed: false,
+        continueOnPreSubmitFailure: true,
+        send: failWith(notSubmitted("gauge dead")),
+      });
+      await harness.promise;
+
+      expect(harness.sendBatchTransaction).toHaveBeenCalledTimes(1);
+      expect(harness.statuses.p0.status).toBe("failed");
     });
 
     it("stops on a never-submitted failure when continuing is not asked for", async () => {
