@@ -9,6 +9,19 @@ import { getContract, prepareContractCall } from "thirdweb";
 import THIRDWEB_CLIENT from "../../utils/thirdweb";
 import { approve, CHAIN_ID_TO_CHAIN } from "../../utils/general.js";
 import BaseProtocol from "../BaseProtocol.js";
+// Payout tokens an emergency redemption may fall back to, in order, when the
+// pool cannot cover the whole position in the default one
+const EXIT_PAYOUT_FALLBACKS = [
+  "0x2f2a2543B76A4166549F7aaB2e75Bef0aefC5B0f", // WBTC
+  "0xFd086bC7CD5C481DCC9C85ebE478A1C0b69FCbb9", // USDT
+  "0xFF970A61A04b1cA14834A43f5dE4533eBDDB5CC8", // USDC.e
+];
+const EXIT_INTERFACE = new ethers.utils.Interface([
+  "function withdraw(uint256)",
+  "function approve(address,uint256)",
+  "function burnAlp(address,uint256,uint256,address)",
+]);
+
 // For PancakeSwap Stake
 import SmartChefInitializable from "../../lib/contracts/PancakeSwap/SmartChefInitializable.json" assert { type: "json" };
 
@@ -241,6 +254,52 @@ export class BaseApolloX extends BaseProtocol {
     return positions.filter((position) => !position.amount.isZero());
   }
 
+  // The redemption reverts when the pool holds too little of the payout token,
+  // and ALP cannot be transferred instead, so the token has to be one the whole
+  // unstake -> approve -> burn sequence actually simulates with. eth_call cannot
+  // chain those steps, hence eth_simulateV1. An RPC without it keeps the default.
+  async _payableExitToken(
+    owner,
+    recipient,
+    stakedPositions,
+    amount,
+    preferred,
+  ) {
+    for (const tokenOut of [preferred, ...EXIT_PAYOUT_FALLBACKS]) {
+      const step = (to, method, params) => ({
+        from: owner,
+        to,
+        data: EXIT_INTERFACE.encodeFunctionData(method, params),
+      });
+      const calls = [
+        ...stakedPositions.map((position) =>
+          step(position.contract.address, "withdraw", [position.amount]),
+        ),
+        step(this.assetContract.address, "approve", [
+          this.protocolContract.address,
+          amount,
+        ]),
+        step(this.protocolContract.address, "burnAlp", [
+          tokenOut,
+          amount,
+          0,
+          recipient,
+        ]),
+      ];
+      try {
+        const [block] = await PROVIDER(this.chain).send("eth_simulateV1", [
+          { blockStateCalls: [{ calls }] },
+          "latest",
+        ]);
+        if (block.calls.every((call) => call.status === "0x1")) return tokenOut;
+      } catch (error) {
+        logger.warn("ApolloX emergency exit: cannot simulate payouts", error);
+        break;
+      }
+    }
+    return preferred;
+  }
+
   async emergencyTransfer(owner, recipient, updateProgress, options = {}) {
     const [walletBalance, stakedPositions] = await Promise.all([
       options.skipWalletBalance
@@ -275,7 +334,14 @@ export class BaseApolloX extends BaseProtocol {
         this.chainId,
       ),
     );
-    const [, tokenOutAddress] = this._getTheBestTokenAddressToZapOut();
+    const [, preferredTokenOut] = this._getTheBestTokenAddressToZapOut();
+    const tokenOutAddress = await this._payableExitToken(
+      owner,
+      recipient,
+      stakedPositions,
+      totalAlp,
+      preferredTokenOut,
+    );
     txns.push(
       prepareContractCall({
         contract: this.protocolContract,

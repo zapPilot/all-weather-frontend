@@ -16,7 +16,10 @@ import {
   collectExitProtocols,
   createPendingAaExitDirectTransaction,
   aaExitPendingUserOpAction,
+  calledAddressesOf,
+  clearAaExitPreflightCache,
   clearAaExitWalletTokenCache,
+  isAaExitComplete,
   createPendingAaExitUserOp,
   debankChainCode,
   executeAaExitPlan,
@@ -35,6 +38,7 @@ import {
   selectFeeToken,
   sendAaExitBatch,
   sendAaExitBatchDirect,
+  shouldFallbackToSponsoredAaExit,
   sweptAddressesOf,
   triageAaExitUnits,
   usdToTokenRawFloor,
@@ -607,6 +611,133 @@ describe("preflightWalletTokens", () => {
   });
 });
 
+describe("preflightWalletTokens when the RPC misbehaves", () => {
+  const OWNER = "0xd33668a245da0D1d00e9e651F93939da09B4Fd9d";
+  // ethers v5 reports any failed eth_call as CALL_EXCEPTION with the real cause
+  // nested underneath
+  const rateLimited = () =>
+    Object.assign(new Error("missing revert data in call exception"), {
+      code: "CALL_EXCEPTION",
+      error: Object.assign(new Error("bad response"), {
+        code: "SERVER_ERROR",
+        status: 429,
+      }),
+    });
+  const balanceOf = (amount) =>
+    ethers.utils.defaultAbiCoder.encode(["uint256"], [amount]);
+  const preflight = (provider) =>
+    preflightWalletTokens({
+      walletTokens: [token({ id: USDC_ARB, price: 1, amount: "7" })],
+      owner: OWNER,
+      recipient: RECIPIENT,
+      chainName: "arbitrum",
+      provider,
+      useCache: true,
+      retryDelayMs: 0,
+    });
+
+  beforeEach(() => clearAaExitWalletTokenCache());
+
+  it("retries instead of leaving the token behind", async () => {
+    const call = vi
+      .fn()
+      .mockRejectedValueOnce(rateLimited())
+      .mockResolvedValueOnce(balanceOf(7))
+      .mockResolvedValueOnce("0x");
+    const result = await preflight({ call });
+
+    expect(result.walletTokens).toHaveLength(1);
+    expect(result.uncheckedTokens).toEqual([]);
+  });
+
+  it("reports a silent RPC as unchecked, not untransferable, and never caches it", async () => {
+    const result = await preflight({
+      call: vi.fn().mockRejectedValue(rateLimited()),
+    });
+    expect(result.untransferableTokens).toEqual([]);
+    expect(result.uncheckedTokens).toHaveLength(1);
+
+    const call = vi
+      .fn()
+      .mockResolvedValueOnce(balanceOf(7))
+      .mockResolvedValueOnce("0x");
+    expect((await preflight({ call })).walletTokens).toHaveLength(1);
+  });
+
+  it("re-reads balances after an exit was submitted", async () => {
+    const first = vi
+      .fn()
+      .mockResolvedValueOnce(balanceOf(7))
+      .mockResolvedValueOnce("0x");
+    await preflight({ call: first });
+    clearAaExitPreflightCache();
+
+    const result = await preflight({
+      call: vi.fn().mockResolvedValueOnce(balanceOf(0)),
+    });
+    expect(result.walletTokens).toEqual([]);
+  });
+});
+
+describe("calledAddressesOf", () => {
+  // A Convex reward pool is both the contract unstaking calls and the receipt
+  // token the wallet lists
+  it("collects the contracts protocol groups call, skipping broken groups", async () => {
+    const result = await calledAddressesOf([
+      {
+        txns: [{ to: "0xAbC" }, { to: async () => "0xDeF" }],
+        buildError: null,
+      },
+      { txns: [{ to: "0x123" }], buildError: "boom" },
+    ]);
+    expect(result).toEqual(new Set(["0xabc", "0xdef"]));
+  });
+});
+
+it("drops a token whose transfer reverts without a reason", async () => {
+  const provider = {
+    call: vi
+      .fn()
+      .mockResolvedValueOnce(
+        ethers.utils.defaultAbiCoder.encode(["uint256"], [1]),
+      )
+      .mockResolvedValueOnce("0x"),
+    estimateGas: vi.fn().mockRejectedValue(new Error("execution reverted")),
+  };
+  const result = await preflightWalletTokens({
+    walletTokens: [token({ id: USDC_ARB, price: 0, amount: "1" })],
+    owner: "0xd33668a245da0D1d00e9e651F93939da09B4Fd9d",
+    recipient: RECIPIENT,
+    chainName: "arbitrum",
+    provider,
+  });
+  expect(result.walletTokens).toEqual([]);
+  expect(result.untransferableTokens).toHaveLength(1);
+});
+
+describe("isAaExitComplete", () => {
+  const group = (uniqueId, rest) => ({
+    uniqueId,
+    txns: ["txn"],
+    buildError: null,
+    ...rest,
+  });
+
+  it("is done only when every group left the wallet", () => {
+    const statuses = { a: "success" };
+    expect(isAaExitComplete([group("a")], statuses)).toBe(true);
+    // never sent, e.g. the run stopped before reaching it
+    expect(isAaExitComplete([group("a"), group("b")], statuses)).toBe(false);
+    // could not even be read
+    expect(
+      isAaExitComplete(
+        [group("a"), group("b", { txns: [], buildError: "RPC down" })],
+        statuses,
+      ),
+    ).toBe(false);
+  });
+});
+
 describe("buildWalletSweepGroups", () => {
   const base = { chainMetadata: arbitrum, recipient: RECIPIENT };
 
@@ -788,6 +919,59 @@ describe("nextExitLevel", () => {
   });
 });
 
+describe("shouldFallbackToSponsoredAaExit", () => {
+  const directFailure = (message, submitted = false) =>
+    new AaExitSubmissionError(new Error(message), {
+      stage: "preparing",
+      submitted,
+    });
+
+  it("falls back when the admin holds no ETH for direct gas", () => {
+    expect(
+      shouldFallbackToSponsoredAaExit(
+        directFailure(
+          "Admin wallet 0x1111 holds 0 ETH on Base but this transaction needs at least 0.001 ETH. Top up that address.",
+        ),
+      ),
+    ).toBe(true);
+    expect(
+      shouldFallbackToSponsoredAaExit(
+        directFailure("insufficient funds for gas * price + value"),
+      ),
+    ).toBe(true);
+  });
+
+  it("falls back when the smart account is not deployed yet", () => {
+    expect(
+      shouldFallbackToSponsoredAaExit(
+        directFailure(
+          "AA Exit direct mode requires the smart account to be deployed on this chain",
+        ),
+      ),
+    ).toBe(true);
+  });
+
+  it("never falls back once anything may have been submitted", () => {
+    expect(
+      shouldFallbackToSponsoredAaExit(
+        directFailure("insufficient funds", true),
+      ),
+    ).toBe(false);
+  });
+
+  it("does not fall back for position failures or plain errors", () => {
+    expect(
+      shouldFallbackToSponsoredAaExit(
+        directFailure("execution reverted: blacklisted"),
+      ),
+    ).toBe(false);
+    expect(
+      shouldFallbackToSponsoredAaExit(new Error("insufficient funds")),
+    ).toBe(false);
+    expect(shouldFallbackToSponsoredAaExit(null)).toBe(false);
+  });
+});
+
 describe("runAaExitGroups", () => {
   const groupsOf = (...overrides) =>
     overrides.map((override, index) => ({
@@ -884,12 +1068,41 @@ describe("runAaExitGroups", () => {
           "Admin wallet 0xabc holds 0.0 ETH on Arbitrum but this transaction needs at least 0.0002 ETH",
         ),
       ),
+      continueOnPreSubmitFailure: true,
     });
     const result = await harness.promise;
 
-    expect(result.status).toBe("pre-submit-failed");
+    // combined attempt + one isolated attempt per group, each failing with
+    // the real reason rather than "unknown"
+    expect(harness.sendBatchTransaction).toHaveBeenCalledTimes(3);
+    expect(result.status).toBe("completed-with-groups");
     expect(harness.statuses.p0.status).toBe("failed");
     expect(harness.statuses.p0.error).includes("needs at least 0.0002 ETH");
+    expect(harness.statuses.p1.status).toBe("failed");
+  });
+
+  it("isolates automatically when the combined batch fails pre-submit, skipping only the broken item", async () => {
+    let call = 0;
+    const harness = runner({
+      groups: groupsOf({}, {}, {}),
+      send: (calls, callbacks) => {
+        call += 1;
+        // combined batch, then p0 alone: both hit the broken item
+        if (call <= 2) {
+          callbacks.onError(notSubmitted("simulation reverted: gauge dead"));
+        } else {
+          callbacks.onSuccess({ transactionHash: "0xok" });
+        }
+      },
+      continueOnPreSubmitFailure: true,
+    });
+    const result = await harness.promise;
+
+    expect(result.status).toBe("completed-with-groups");
+    expect(harness.statuses.p0.status).toBe("failed");
+    expect(harness.statuses.p0.error).includes("gauge dead");
+    expect(harness.statuses.p1.status).toBe("success");
+    expect(harness.statuses.p2.status).toBe("success");
   });
 
   it("keeps a submitted-but-unconfirmed failure unknown", async () => {
@@ -954,6 +1167,46 @@ describe("runAaExitGroups", () => {
       expect(result.status).toBe(status);
       expect(harness.sendBatchTransaction).toHaveBeenCalledTimes(2);
       expect(harness.statuses.p2).toBeUndefined();
+    });
+
+    // Loose tokens travel in chunks of ten: one that will not move must not
+    // strand the other nine
+    it("splits a failing token chunk and leaves only the broken token behind", async () => {
+      const harness = runner({
+        groups: groupsOf({
+          kind: "sweep",
+          dependent: false,
+          txns: ["ok-1", "bad", "ok-2"],
+        }),
+        combinedAllowed: false,
+        continueOnPreSubmitFailure: true,
+        send: (calls, callbacks) =>
+          calls.includes("bad")
+            ? callbacks.onError(notSubmitted("token paused"))
+            : callbacks.onSuccess({ transactionHash: "0xok" }),
+      });
+      const result = await harness.promise;
+
+      expect(
+        harness.sendBatchTransaction.mock.calls.map(([calls]) => calls),
+      ).toEqual([["ok-1", "bad", "ok-2"], ["ok-1"], ["bad"], ["ok-2"]]);
+      expect(harness.statuses.p0.status).toBe("partial");
+      expect(harness.statuses.p0.error).includes("token paused");
+      // a retry carries only what is still in the wallet
+      expect(result.groups[0].txns).toEqual(["bad"]);
+    });
+
+    it("never splits a dependent unstake -> transfer chain on a dry-run failure", async () => {
+      const harness = runner({
+        groups: groupsOf({ level: 1, txns: ["unstake", "transfer"] }),
+        combinedAllowed: false,
+        continueOnPreSubmitFailure: true,
+        send: failWith(notSubmitted("gauge dead")),
+      });
+      await harness.promise;
+
+      expect(harness.sendBatchTransaction).toHaveBeenCalledTimes(1);
+      expect(harness.statuses.p0.status).toBe("failed");
     });
 
     it("stops on a never-submitted failure when continuing is not asked for", async () => {
@@ -2213,7 +2466,7 @@ describe("AA UserOp probing, planning and triage", () => {
     expect(probe).toHaveBeenCalledTimes(1);
     expect(plan.batches).toHaveLength(1);
     expect(plan.batches[0].units).toHaveLength(20);
-    expect(plan.needsSelection).toBeUndefined();
+    expect(plan.autoIsolate).toBeUndefined();
     expect(onProbe.mock.calls[0][0]).toEqual({
       probeCount: 1,
       candidateCount: 20,
@@ -2223,7 +2476,7 @@ describe("AA UserOp probing, planning and triage", () => {
   // Splitting produced batches that each passed a probe taken from the same
   // starting state and then reverted on chain, because the first batch moved a
   // balance the later ones still asked for.
-  it("hands a failing batch back for manual selection instead of splitting it", async () => {
+  it("flags a failing batch for automatic per-item isolation, never manual selection", async () => {
     const groups = Array.from({ length: 20 }, (_, index) => probeGroup(index));
     const probe = vi.fn(async (candidateGroups) => {
       if (idsOf(candidateGroups).includes("p7"))
@@ -2239,7 +2492,7 @@ describe("AA UserOp probing, planning and triage", () => {
 
     expect(probe).toHaveBeenCalledTimes(1);
     expect(plan.batches).toEqual([]);
-    expect(plan.needsSelection).toBe(true);
+    expect(plan.autoIsolate).toBe(true);
     expect(plan.fullBatchError).toBe("ERC20: transfer amount exceeds balance");
   });
 
@@ -2313,6 +2566,28 @@ describe("AA UserOp probing, planning and triage", () => {
       },
     ]);
     expect(triage.filter((item) => item.aloneOk)).toHaveLength(3);
+  });
+
+  it("materializes no claimed-rewards group from safe (level 1) groups", async () => {
+    const groups = [
+      probeGroup(0, {
+        level: 1,
+        rewardBalances: [
+          { address: USDC_ARB, balance: ethers.BigNumber.from(100) },
+        ],
+      }),
+    ];
+    const plan = await planAaExitBatches({
+      groups,
+      chainMetadata: arbitrum,
+      recipient: RECIPIENT,
+      probe: vi.fn(async () => {}),
+    });
+    expect(
+      plan.batches[0].groups.find(
+        (group) => group.uniqueId === "claimed-rewards",
+      ),
+    ).toBeUndefined();
   });
 
   it("rebuilds claimed rewards from the producers in the batch only", async () => {

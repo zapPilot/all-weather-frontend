@@ -5,11 +5,28 @@ import ERC20_ABI from "../lib/contracts/ERC20.json" assert { type: "json" };
 import ERC20_Minimal from "../lib/contracts/minimal/ERC20_Minimal.json" assert { type: "json" };
 import { prepareContractCall, getContract, defineChain } from "thirdweb";
 import THIRDWEB_CLIENT from "../utils/thirdweb";
+// The thirdweb SDK sends RPC traffic to rpc.thirdweb.com/<clientId> unless
+// the chain carries an rpc override. Point the chains we already run our own
+// RPC endpoints for (the same env URLs PROVIDER below uses for ethers reads)
+// at those endpoints, so SDK reads, simulations and receipt polling —
+// including the AA exit direct path — keep working if Thirdweb's API is
+// down, rate-limited, or the clientId is revoked. Chains without a
+// configured endpoint keep the SDK default.
+const OWN_RPC_URLS = {
+  8453: process.env.NEXT_PUBLIC_BASE_RPC_PROVIDER_URL,
+  42161: process.env.NEXT_PUBLIC_ARBITRUM_RPC_PROVIDER_URL,
+  10: process.env.NEXT_PUBLIC_OPTIMISM_RPC_PROVIDER_URL,
+  56: process.env.NEXT_PUBLIC_BSC_RPC_PROVIDER_URL,
+};
+const withOwnRpc = (chain) => {
+  const rpc = OWN_RPC_URLS[chain.id];
+  return rpc ? defineChain({ ...chain, rpc }) : chain;
+};
 export const CHAIN_ID_TO_CHAIN = {
-  8453: base,
-  42161: arbitrum,
-  10: optimism,
-  56: bsc,
+  8453: withOwnRpc(base),
+  42161: withOwnRpc(arbitrum),
+  10: withOwnRpc(optimism),
+  56: withOwnRpc(bsc),
   137: polygon,
   1088: defineChain(1088),
 };

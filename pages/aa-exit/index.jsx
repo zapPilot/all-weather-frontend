@@ -42,13 +42,13 @@ import {
   aaExitPendingUserOpStorageKey,
   buildClaimedRewardsGroup,
   buildProtocolGroups,
+  clearAaExitPreflightCache,
   clearPendingAaExitDirectTransaction,
   clearPendingAaExitUserOp,
   createPendingAaExitDirectTransaction,
   createPendingAaExitUserOp,
-  diagnoseAaBatchFailure,
-  diagnoseAaBatchFailureDirect,
   executeAaExitPlan,
+  isAaExitComplete,
   isAaExitUserOpReceiptFailure,
   isPendingAaExitUserOpDead,
   materializeExitCandidate,
@@ -62,8 +62,8 @@ import {
   scanAaExit,
   sendAaExitBatch,
   sendAaExitBatchDirect,
+  shouldFallbackToSponsoredAaExit,
   transactionHashFromAaExitUserOpError,
-  triageAaExitUnits,
   waitForPendingAaExitDirectTransaction,
   waitForPendingAaExitUserOp,
   writePendingAaExitDirectTransaction,
@@ -78,6 +78,22 @@ import logger from "../../utils/logger";
 const { Title, Text, Paragraph } = Typography;
 
 const CHAIN_LABEL = { arbitrum: "Arbitrum", base: "Base", op: "Optimism" };
+
+// Keyed by smart wallet (same address on all three chains). A device-wide key
+// would prefill one wallet's destination while exiting another wallet.
+const recipientStorageKey = (address) =>
+  `aa-exit-recipient:v2:${(address || "").toLowerCase()}`;
+const chainStatusStorageKey = (address) =>
+  `aa-exit-chain-status:v1:${(address || "").toLowerCase()}`;
+
+const readStoredJson = (key) => {
+  try {
+    const raw = window.localStorage.getItem(key);
+    return raw ? JSON.parse(raw) : null;
+  } catch {
+    return null;
+  }
+};
 
 const KIND_TAG = {
   protocol: { color: "blue", text: "Position" },
@@ -107,7 +123,7 @@ const STATUS_ICON = {
   submitted: "⏳",
 };
 
-const LEVEL_TAG = { 1: "no-claim", 2: "split" };
+const LEVEL_TAG = { 2: "split" };
 
 const PAGE_SURFACE =
   "min-h-screen bg-gradient-to-br from-slate-50 via-blue-50 to-indigo-100";
@@ -130,9 +146,9 @@ const formatAmount = (raw, decimals) =>
 const shortAddress = (address) =>
   `${address.slice(0, 6)}...${address.slice(-4)}`;
 
-// The sponsored path is the default on every network, but Thirdweb has rejected
-// large exit batches before. Point at the toggle when the failure came from the
-// paymaster or bundler rather than from the batch itself.
+// Direct mode is the default (see below), so this only fires for users who
+// turned it off and then hit a paymaster/bundler rejection on the sponsored
+// path. Point them back at the toggle rather than at the batch itself.
 const sponsorshipHint = (error, directMode) => {
   if (directMode) return "";
   return classifyEmergencyExitBatchError(error) ===
@@ -150,27 +166,86 @@ const cacheAgeLabel = (fetchedAt) => {
   return `${hours}h ${minutes % 60}m`;
 };
 
+const CHAIN_STATUS_LABEL = {
+  done: "Done",
+  partial: "Partially done — some items skipped",
+  empty: "Nothing to move",
+};
+
+// Copyable summary for the user's own AI (or their future self): what moved,
+// what was skipped or left unclaimed, and the fact that any further
+// unwinding/swapping is theirs to do — this page deliberately does none.
+const buildHandoffText = ({
+  smartAccountAddress,
+  recipient,
+  chainStatus,
+  currentChain,
+  rows,
+  untransferableTokens,
+  feeStatus,
+}) => {
+  const lines = [
+    "AA wallet exit handoff",
+    `Smart wallet (AA): ${smartAccountAddress}`,
+    `Destination wallet (my own EOA): ${recipient || "(not set)"}`,
+    "",
+    "Chain progress:",
+  ];
+  for (const chain of AA_EXIT_CHAINS) {
+    const entry = chainStatus[chain];
+    lines.push(
+      `- ${CHAIN_LABEL[chain]}: ${
+        entry
+          ? CHAIN_STATUS_LABEL[entry.status] || entry.status
+          : "not done yet"
+      }${entry?.summary ? ` (${entry.summary})` : ""}`,
+    );
+  }
+  const skipped = rows.filter(
+    (row) => row.status === "failed" || row.status === "partial",
+  );
+  if (skipped.length > 0) {
+    lines.push("", `Skipped on ${CHAIN_LABEL[currentChain] || currentChain}:`);
+    skipped.forEach((row) =>
+      lines.push(`- ${row.label}: ${row.error || row.status}`),
+    );
+  }
+  if (untransferableTokens.length > 0) {
+    lines.push(
+      "",
+      "Tokens whose contracts block transfers (still in the AA wallet):",
+    );
+    untransferableTokens.forEach((token) =>
+      lines.push(`- ${token.symbol}: ${token.address}`),
+    );
+  }
+  if (feeStatus === "failed") {
+    lines.push(
+      "",
+      "The ~$1 exit fee could not be transferred and stayed in the AA wallet.",
+    );
+  }
+  lines.push(
+    "",
+    "What happened: positions were unstaked only where staking made them non-transferable, then sent as raw LP / receipt / NFT tokens plus loose ERC20s and native ETH. No swaps, no remove-liquidity, no reward claims were attempted — unclaimed rewards remain in the protocols, credited to the AA wallet address. Claiming them later has to be done from the AA wallet, not from my EOA.",
+    "",
+    "Next steps are mine, depending on what I want: convert back to fiat, keep investing safely, unwind/swap/claim, or simply leave the tokens as they are. I can paste this summary to my own AI and ask it to walk me through the steps one at a time from my EOA. Nothing here needs urgent action, and I should verify every address and contract myself before signing anything.",
+    "",
+    "Important: if I log in with Google/Telegram/X/passkey (in-app wallet) instead of my own external wallet, my admin key is held by Thirdweb. While Thirdweb is alive I should export that key or add my own EOA as a second admin, otherwise a Thirdweb shutdown could freeze anything left in the AA wallet.",
+  );
+  return lines.join("\n");
+};
+
 function ResultRow({
   row,
   explorerUrl,
   smartAccountAddress,
   onRetry,
   disabled,
-  selectable,
-  selected,
-  onSelect,
 }) {
   const tag = KIND_TAG[row.kind] || KIND_TAG.protocol;
   return (
     <div className="flex items-start justify-between gap-3 py-2 border-b border-gray-100 last:border-0">
-      {selectable && (
-        <Checkbox
-          className="mt-1"
-          checked={selected}
-          disabled={disabled || row.status === "success" || row.txnCount === 0}
-          onChange={(event) => onSelect(row.uniqueId, event.target.checked)}
-        />
-      )}
       <div className="min-w-0 flex-1">
         <div className="flex items-center gap-2 flex-wrap">
           <span className={STATUS_COLOR[row.status] || STATUS_COLOR.pending}>
@@ -250,19 +325,22 @@ export default function AaExit() {
   const [untransferableTokens, setUntransferableTokens] = useState([]);
   const [walletTokenCacheInfo, setWalletTokenCacheInfo] = useState(null);
   const [gasPayer, setGasPayer] = useState(null);
-  const [sharedAssets, setSharedAssets] = useState([]);
   const [retrying, setRetrying] = useState(null);
-  // Who pays for gas. Off means a sponsored Thirdweb UserOperation; on means a
-  // plain admin -> AA.executeBatch transaction out of the admin EOA's own ETH.
-  // Deliberately not persisted: a forgotten toggle quietly spends the admin's
-  // balance, so every visit re-decides.
-  const [directMode, setDirectMode] = useState(false);
-  // Populated only when the single combined batch fails preflight: the exit then
-  // becomes a manual pick-and-try instead of an automatic isolation run.
-  const [selectedUnitIds, setSelectedUnitIds] = useState(null);
-  const [fullBatchError, setFullBatchError] = useState(null);
-  const [triageResults, setTriageResults] = useState(null);
-  const [triageRunning, setTriageRunning] = useState(false);
+  // Who pays for gas. On means a plain admin -> AA.executeBatch transaction
+  // out of the admin EOA's own ETH; off means a sponsored Thirdweb
+  // UserOperation. Direct is the default: this page exists to get funds out
+  // when the sponsored path cannot be trusted (paymaster policy has rejected
+  // large exit batches before, and a Thirdweb outage must not strand the
+  // exit), and the gas cost is shown before signing. Deliberately not
+  // persisted: every visit and chain switch returns to the direct default.
+  const [directMode, setDirectMode] = useState(true);
+  // True when the combined batch failed preflight: Exit then submits each
+  // item on its own automatically — no manual pick-and-try.
+  const [autoIsolate, setAutoIsolate] = useState(false);
+  const [feeStatus, setFeeStatus] = useState(null);
+  // Per-chain exit progress for the three-chain checklist, persisted so the
+  // user can leave and come back between chains.
+  const [chainStatus, setChainStatus] = useState({});
   const [pendingUserOp, setPendingUserOp] = useState(null);
   const [pendingDirectTransaction, setPendingDirectTransaction] =
     useState(null);
@@ -287,6 +365,10 @@ export default function AaExit() {
   // Prepared transactions embed the recipient in calldata. Never execute a plan
   // after the input changes until it has been rebound to the new destination.
   const planRecipientRef = useRef(null);
+  // The $1 fee group lives outside the exit groups: submitted separately,
+  // best-effort, after principal has moved.
+  const feeGroupRef = useRef(null);
+  const feeAttemptedRef = useRef(false);
   const planDirectModeRef = useRef(null);
   // Mirrors each row's status outside React so a run can decide its final phase
   // without reading state it just queued an update for
@@ -294,6 +376,12 @@ export default function AaExit() {
 
   const chainMetadata = useMemo(() => {
     if (!activeChain) return null;
+    // Prefer our own chain definition: it carries the env RPC override, so
+    // exit reads/simulations/receipt polling do not depend on Thirdweb's RPC
+    // endpoint. The wallet's chain object has no rpc override and would send
+    // that traffic to rpc.thirdweb.com.
+    const ownChain = CHAIN_ID_TO_CHAIN[activeChain.id];
+    if (ownChain) return ownChain;
     return activeChain.name
       ? activeChain
       : { ...activeChain, name: CHAIN_ID_TO_CHAIN_STRING[activeChain.id] };
@@ -320,13 +408,32 @@ export default function AaExit() {
               }, expected ${chainMetadata?.id ?? "unknown"}`,
             );
           }
-          result = await sendAaExitBatchDirect({
-            transactions,
-            adminAccount,
-            chainMetadata,
-            expectedSmartAccountAddress: account?.address,
-            onStage: callbacks.onStage,
-          });
+          try {
+            result = await sendAaExitBatchDirect({
+              transactions,
+              adminAccount,
+              chainMetadata,
+              expectedSmartAccountAddress: account?.address,
+              onStage: callbacks.onStage,
+            });
+          } catch (directError) {
+            // Admin holds no ETH on this chain (typical for in-app-wallet
+            // users) or the smart account is not deployed yet: the direct
+            // attempt provably submitted nothing, so retry the same calls
+            // sponsored — the paymaster covers gas. If that also fails, its
+            // error is the one reported and the item is skipped while the
+            // rest of the exit continues.
+            if (!shouldFallbackToSponsoredAaExit(directError)) {
+              throw directError;
+            }
+            result = await sendAaExitBatch({
+              transactions,
+              adminAccount,
+              chainMetadata,
+              expectedSmartAccountAddress: account?.address,
+              onStage: callbacks.onStage,
+            });
+          }
         } else {
           result = await sendAaExitBatch({
             transactions,
@@ -352,15 +459,15 @@ export default function AaExit() {
     planDirectModeRef.current = null;
     statusRef.current = {};
     setRows([]);
+    feeGroupRef.current = null;
+    feeAttemptedRef.current = false;
+    setFeeStatus(null);
     setFeePlan(null);
     setWalletScanFailed(false);
     setUntransferableTokens([]);
     setWalletTokenCacheInfo(null);
     setGasPayer(null);
-    setSharedAssets([]);
-    setSelectedUnitIds(null);
-    setFullBatchError(null);
-    setTriageResults(null);
+    setAutoIsolate(false);
     setSubmissionStage("");
     setRecoveredSubmission(null);
     setPendingDirectTransaction(null);
@@ -369,7 +476,7 @@ export default function AaExit() {
   }, []);
 
   useEffect(() => {
-    setDirectMode(false);
+    setDirectMode(true);
   }, [chainMetadata?.id]);
 
   const restorePendingUserOp = useCallback(
@@ -496,23 +603,81 @@ export default function AaExit() {
     restorePendingUserOp,
   ]);
 
+  // Another smart wallet means another owner: drop the previous destination, then
+  // restore the one this wallet used on an earlier chain or visit.
+  useEffect(() => {
+    if (!account?.address) return;
+    const stored = readStoredJson(recipientStorageKey(account.address));
+    const restored = !!stored && ethers.utils.isAddress(stored);
+    setRecipientTouched(restored);
+    setRecipient(restored ? stored : "");
+  }, [account?.address]);
+
   // useAdminWallet falls back to the active wallet when there is no admin, which
   // would prefill the smart wallet's own address — the one address this must not
   // send to
   useEffect(() => {
-    if (recipientTouched) return;
+    if (recipientTouched || !account?.address) return;
+    const stored = readStoredJson(recipientStorageKey(account.address));
+    if (stored && ethers.utils.isAddress(stored)) return;
     const adminAddress = adminWallet?.getAccount()?.address;
     if (
       adminAddress &&
-      adminAddress.toLowerCase() !== account?.address?.toLowerCase()
+      adminAddress.toLowerCase() !== account.address.toLowerCase()
     ) {
       setRecipient(adminAddress);
     }
   }, [adminWallet, account?.address, recipientTouched]);
 
+  // Remembered only when the user confirms holding its keys, so a mistyped
+  // address is never restored on the next chain
+  const handleConfirm = (checked) => {
+    setConfirmed(checked);
+    if (!checked || !account?.address || !ethers.utils.isAddress(recipient)) {
+      return;
+    }
+    try {
+      window.localStorage.setItem(
+        recipientStorageKey(account.address),
+        JSON.stringify(recipient),
+      );
+    } catch {
+      // storage unavailable: the address simply will not persist
+    }
+  };
+
+  useEffect(() => {
+    if (!account?.address) return;
+    setChainStatus(
+      readStoredJson(chainStatusStorageKey(account.address)) || {},
+    );
+  }, [account?.address]);
+
+  const recordChainStatus = useCallback(
+    (status, summary) => {
+      if (!account?.address || !chainName) return;
+      setChainStatus((current) => {
+        const next = {
+          ...current,
+          [chainName]: { status, summary, at: Date.now() },
+        };
+        try {
+          window.localStorage.setItem(
+            chainStatusStorageKey(account.address),
+            JSON.stringify(next),
+          );
+        } catch {
+          // checklist persistence is best-effort
+        }
+        return next;
+      });
+    },
+    [account?.address, chainName],
+  );
+
   useEffect(() => {
     setConfirmed(false);
-  }, [recipient]);
+  }, [recipient, account?.address]);
 
   const recipientError =
     recipient.length > 0 &&
@@ -552,6 +717,34 @@ export default function AaExit() {
     );
   }, []);
 
+  const finishRun = useCallback(
+    (status) => {
+      if (
+        status === "cancelled" ||
+        status === "unknown" ||
+        status === "submitted"
+      ) {
+        setPhase(status);
+        return;
+      }
+      const done = isAaExitComplete(groupsRef.current, statusRef.current);
+      const summary = groupsRef.current
+        .filter((group) => group.txns.length > 0 || group.buildError)
+        .map(
+          (group) =>
+            `${group.label}: ${
+              group.buildError
+                ? "failed"
+                : statusRef.current[group.uniqueId] || "pending"
+            }`,
+        )
+        .join("; ");
+      recordChainStatus(done ? "done" : "partial", summary);
+      setPhase(done ? "done" : "partial");
+    },
+    [recordChainStatus],
+  );
+
   const handleBatchStage = useCallback(
     (event) => {
       setSubmissionStage(event.stage || "");
@@ -563,6 +756,12 @@ export default function AaExit() {
         `userOpHash=${event.userOpHash || "none"}`,
         `transactionHash=${event.transactionHash || "none"}`,
       );
+
+      // Balances are about to change, so the next scan must not trust the
+      // cached ones
+      if (event.stage === "submitting" || event.stage === "submitted") {
+        clearAaExitPreflightCache();
+      }
 
       if (
         (event.stage === "submitting" || event.stage === "submitted") &&
@@ -782,7 +981,8 @@ export default function AaExit() {
   useEffect(() => {
     if (
       !pendingUserOp ||
-      phase !== "submitted" ||
+      phase === "running" ||
+      phase === "scanning" ||
       pendingUserOp.chainId !== chainMetadata?.id
     ) {
       return undefined;
@@ -818,27 +1018,18 @@ export default function AaExit() {
             transactionHash: receipt.transactionHash,
           }),
         );
-        const hadCurrentRows = Object.keys(statusRef.current).length > 0;
-        const nextStatuses = { ...statusRef.current };
-        pendingUserOp.groupIds.forEach((uniqueId) => {
-          nextStatuses[uniqueId] = recoveredRowStatus;
-        });
-        const stalled = Object.values(nextStatuses).some(
-          (status) => status === "failed" || status === "partial",
-        );
         setPendingUserOp(null);
         setRecoveredSubmission({
           status: "confirmed",
           userOpHash: pendingUserOp.userOpHash,
           transactionHash: receipt.transactionHash,
         });
-        setPhase(
-          hadCurrentRows
-            ? stalled || pendingUserOp.batchIndex < pendingUserOp.batchCount - 1
-              ? "partial"
-              : "done"
-            : "idle",
-        );
+        if (pendingUserOp.groupIds.includes("exit-fee")) {
+          setFeeStatus(recoveredRowStatus === "success" ? "success" : "failed");
+        }
+        // Without rows (a reload) there is nothing to judge completeness from
+        if (groupsRef.current.length > 0) finishRun("recovered");
+        else setPhase("idle");
       } catch (error) {
         if (cancelled) return;
         if (isAaExitUserOpReceiptFailure(error)) {
@@ -863,9 +1054,11 @@ export default function AaExit() {
             userOpHash: pendingUserOp.userOpHash,
             transactionHash,
           });
-          setPhase(
-            Object.keys(statusRef.current).length > 0 ? "partial" : "idle",
-          );
+          if (pendingUserOp.groupIds.includes("exit-fee")) {
+            setFeeStatus("failed");
+          }
+          if (groupsRef.current.length > 0) finishRun("recovered");
+          else setPhase("idle");
           return;
         }
         logger.warn(
@@ -883,12 +1076,13 @@ export default function AaExit() {
       cancelled = true;
       if (retryTimer) window.clearTimeout(retryTimer);
     };
-  }, [chainMetadata, pendingUserOp, phase, updateGroup]);
+  }, [chainMetadata, finishRun, pendingUserOp, phase, updateGroup]);
 
   useEffect(() => {
     if (
       !pendingDirectTransaction ||
-      (phase !== "submitted" && phase !== "unknown") ||
+      phase === "running" ||
+      phase === "scanning" ||
       pendingDirectTransaction.chainId !== chainMetadata?.id
     ) {
       return undefined;
@@ -929,28 +1123,17 @@ export default function AaExit() {
             transactionHash: pendingDirectTransaction.transactionHash,
           }),
         );
-        const hadCurrentRows = Object.keys(statusRef.current).length > 0;
-        const nextStatuses = { ...statusRef.current };
-        pendingDirectTransaction.groupIds.forEach((uniqueId) => {
-          nextStatuses[uniqueId] = recoveredRowStatus;
-        });
-        const stalled = Object.values(nextStatuses).some(
-          (status) => status === "failed" || status === "partial",
-        );
         setPendingDirectTransaction(null);
         setRecoveredSubmission({
           status: receiptReverted ? "direct-failed" : "direct-confirmed",
           transactionHash: pendingDirectTransaction.transactionHash,
         });
-        setPhase(
-          hadCurrentRows
-            ? stalled ||
-              pendingDirectTransaction.batchIndex <
-                pendingDirectTransaction.batchCount - 1
-              ? "partial"
-              : "done"
-            : "idle",
-        );
+        if (pendingDirectTransaction.groupIds.includes("exit-fee")) {
+          setFeeStatus(recoveredRowStatus === "success" ? "success" : "failed");
+        }
+        // Without rows (a reload) there is nothing to judge completeness from
+        if (groupsRef.current.length > 0) finishRun("recovered");
+        else setPhase("idle");
       } catch (error) {
         if (cancelled) return;
         logger.warn(
@@ -968,7 +1151,7 @@ export default function AaExit() {
       cancelled = true;
       if (retryTimer) window.clearTimeout(retryTimer);
     };
-  }, [chainMetadata, pendingDirectTransaction, phase, updateGroup]);
+  }, [chainMetadata, finishRun, pendingDirectTransaction, phase, updateGroup]);
 
   const updateScanProgress = useCallback((event) => {
     setScanProgress((current) => {
@@ -1045,9 +1228,8 @@ export default function AaExit() {
     [account?.address, recipient, chainMetadata],
   );
 
-  // Both the plan and the on-demand triage need the same simulation entry
-  // points, and both must fail loudly rather than silently skip the dry run when
-  // the admin account cannot be resolved.
+  // The plan's dry run must fail loudly rather than silently skip when the
+  // admin account cannot be resolved.
   const buildProbeFns = useCallback(() => {
     const adminAccount = adminWallet?.getAccount();
     if (!adminAccount?.address) {
@@ -1062,26 +1244,11 @@ export default function AaExit() {
         chainMetadata,
         smartAccountAddress: account.address,
       });
-    const diagnose = (group) =>
-      (directMode ? diagnoseAaBatchFailureDirect : diagnoseAaBatchFailure)({
-        groups: materializeExitCandidate({
-          units: [group],
-          chainMetadata,
-          recipient,
-        }),
-        adminAccount,
-        chainMetadata,
-        smartAccountAddress: account.address,
-      });
-    return { adminAccount, probe, diagnose };
+    return { adminAccount, probe };
   }, [account?.address, adminWallet, chainMetadata, directMode, recipient]);
 
   const prepareExitPlan = useCallback(
-    async ({
-      walletTokensOverride,
-      forceRefreshWalletTokens = false,
-      selectedUnitIds: selection = null,
-    } = {}) => {
+    async ({ walletTokensOverride, forceRefreshWalletTokens = false } = {}) => {
       const { adminAccount, probe } = buildProbeFns();
       // Only direct mode spends the admin's own ETH; under sponsorship the
       // paymaster pays and showing this balance would point at the wrong wallet
@@ -1111,7 +1278,6 @@ export default function AaExit() {
         chainMetadata,
         recipient,
         probe,
-        selectedUnitIds: selection,
         onProbe: ({ candidateCount }) =>
           setScanProgress((current) => ({
             ...current,
@@ -1140,16 +1306,13 @@ export default function AaExit() {
   );
 
   const applyPreparedPlan = useCallback(
-    (
-      {
-        result,
-        plan,
-        recipient: plannedRecipient,
-        directMode: plannedDirectMode,
-        gasPayer,
-      },
-      { keepSelection = null } = {},
-    ) => {
+    ({
+      result,
+      plan,
+      recipient: plannedRecipient,
+      directMode: plannedDirectMode,
+      gasPayer,
+    }) => {
       setGasPayer(gasPayer || null);
       groupsRef.current = result.groups;
       planRef.current = plan;
@@ -1166,30 +1329,18 @@ export default function AaExit() {
       if (result.walletTokenCacheInfo) {
         setWalletTokenCacheInfo(result.walletTokenCacheInfo);
       }
-      setSharedAssets(result.sharedAssets || []);
-      setFullBatchError(plan.needsSelection ? plan.fullBatchError : null);
-      // A narrowing dry-run reaches the same items with the same balances, so
-      // per-item verdicts from an earlier triage still hold
-      if (!keepSelection) setTriageResults(null);
-      // The combined batch failed preflight, so the exit becomes a manual pick.
-      // Everything movable starts checked: the most common outcome is that only
-      // one or two items need unchecking.
-      setSelectedUnitIds(
-        keepSelection ||
-          (plan.needsSelection
-            ? new Set(
-                result.groups
-                  .filter((group) => !group.buildError && group.txns.length > 0)
-                  .map((group) => group.uniqueId),
-              )
-            : null),
-      );
+      feeGroupRef.current = result.feeGroup || null;
+      feeAttemptedRef.current = false;
+      setFeeStatus(result.feeGroup ? "pending" : null);
+      // Combined batch failed preflight: Exit will isolate per item
+      // automatically. Nothing for the user to pick.
+      setAutoIsolate(!!plan.autoIsolate);
     },
     [],
   );
 
   const handleScan = useCallback(
-    async ({ forceRefresh = false, selection = null } = {}) => {
+    async ({ forceRefresh = false } = {}) => {
       if (!(await ensureNoPendingUserOp())) return;
       setPhase("scanning");
       setRecoveredSubmission(null);
@@ -1201,14 +1352,12 @@ export default function AaExit() {
       try {
         const prepared = await prepareExitPlan({
           forceRefreshWalletTokens: forceRefresh,
-          selectedUnitIds: selection,
-          // Narrowing an already-scanned plan must not pay for the wallet lookup
-          // again; only the dry run needs to be redone
-          walletTokensOverride: selection
-            ? walletTokenSnapshotRef.current
-            : undefined,
         });
-        applyPreparedPlan(prepared, { keepSelection: selection });
+        applyPreparedPlan(prepared);
+        // A group that failed to build is not "nothing": it could not be read
+        if (prepared.result.groups.length === 0) {
+          recordChainStatus("empty", "Nothing transferable found.");
+        }
         setPhase("ready");
       } catch (error) {
         openNotificationWithIcon(
@@ -1226,68 +1375,9 @@ export default function AaExit() {
       applyPreparedPlan,
       notificationAPI,
       chainName,
+      recordChainStatus,
     ],
   );
-
-  // Simulation only. Dry-runs every item on its own so the two very different
-  // reasons a combined batch fails can be told apart: an item that already fails
-  // alone is genuinely stuck, while items that only fail together are competing
-  // for the same balance.
-  const handleTriage = useCallback(async () => {
-    if (phase !== "ready" || exitPlanStale) return;
-    setTriageRunning(true);
-    try {
-      const { probe, diagnose } = buildProbeFns();
-      const results = await triageAaExitUnits({
-        groups: groupsRef.current,
-        chainMetadata,
-        recipient,
-        probe,
-        diagnose,
-      });
-      setTriageResults(results);
-    } catch (error) {
-      openNotificationWithIcon(
-        notificationAPI,
-        "Could not dry-run the items",
-        "error",
-        error?.message || String(error),
-      );
-    } finally {
-      setTriageRunning(false);
-    }
-  }, [
-    buildProbeFns,
-    chainMetadata,
-    exitPlanStale,
-    notificationAPI,
-    phase,
-    recipient,
-  ]);
-
-  const handleSelectUnit = useCallback((uniqueId, checked) => {
-    setSelectedUnitIds((current) => {
-      const next = new Set(current || []);
-      if (checked) next.add(uniqueId);
-      else next.delete(uniqueId);
-      return next;
-    });
-  }, []);
-
-  const finishRun = useCallback((status) => {
-    if (
-      status === "cancelled" ||
-      status === "unknown" ||
-      status === "submitted"
-    ) {
-      setPhase(status);
-      return;
-    }
-    const stalled = Object.values(statusRef.current).some(
-      (rowStatus) => rowStatus === "failed" || rowStatus === "partial",
-    );
-    setPhase(stalled ? "partial" : "done");
-  }, []);
 
   // Prepared calldata embeds the recipient, so an edited destination or a flipped
   // submission mode has to rebuild before anything is signed. The wallet-token
@@ -1315,9 +1405,8 @@ export default function AaExit() {
     try {
       const prepared = await prepareExitPlan({
         walletTokensOverride: walletTokenSnapshotRef.current,
-        selectedUnitIds,
       });
-      applyPreparedPlan(prepared, { keepSelection: selectedUnitIds });
+      applyPreparedPlan(prepared);
       return { ok: true, plan: prepared.plan };
     } catch (error) {
       openNotificationWithIcon(
@@ -1335,25 +1424,126 @@ export default function AaExit() {
     notificationAPI,
     prepareExitPlan,
     recipient,
-    selectedUnitIds,
+  ]);
+
+  // The $1 fee, submitted only after principal has moved and only once per
+  // scan. Best-effort by design: any failure is reported in the fee line and
+  // strands at most ~$1 in the AA — it never blocks or reverts the exit.
+  const attemptFee = useCallback(async () => {
+    const feeGroup = feeGroupRef.current;
+    if (!feeGroup || feeAttemptedRef.current) return;
+    const movedSomething = Object.values(statusRef.current).some(
+      (rowStatus) => rowStatus === "success" || rowStatus === "partial",
+    );
+    if (!movedSomething) {
+      setFeeStatus("skipped");
+      return;
+    }
+    feeAttemptedRef.current = true;
+    try {
+      const result = await runAaExitGroups({
+        groups: [feeGroup],
+        sendBatchTransaction: sendExitBatchTransaction,
+        updateGroup: () => {},
+        rebuildGroup,
+        onBatchStage: handleBatchStage,
+        combinedAllowed: false,
+      });
+      const feeResult = result.groups?.[0];
+      setFeeStatus(
+        feeResult?.status === "success"
+          ? "success"
+          : result.status === "submitted" || result.status === "unknown"
+          ? "pending"
+          : "failed",
+      );
+    } catch {
+      setFeeStatus("failed");
+    }
+  }, [handleBatchStage, rebuildGroup, sendExitBatchTransaction]);
+
+  // One signature per item. Each group runs its own simulate + estimate
+  // before signing, degrades to per-transaction submission on failure, and a
+  // broken item is named by its own error and skipped instead of stopping
+  // the rest. This is the automatic fallback, not a mode the user picks.
+  const runIsolated = useCallback(async () => {
+    const units = groupsRef.current.filter(
+      (group) => !group.buildError && (group.txns || []).length > 0,
+    );
+    if (units.length === 0) {
+      setPhase("ready");
+      return { status: "empty" };
+    }
+    const result = await withSubmissionLock(async () => {
+      setPhase("running");
+      return runAaExitGroups({
+        groups: materializeExitCandidate({ units, chainMetadata, recipient }),
+        sendBatchTransaction: sendExitBatchTransaction,
+        updateGroup,
+        rebuildGroup,
+        onBatchStage: handleBatchStage,
+        combinedAllowed: false,
+        continueOnPreSubmitFailure: true,
+      });
+    });
+    if (result.status === "locked") {
+      openNotificationWithIcon(
+        notificationAPI,
+        "AA Exit is already open in another tab",
+        "warning",
+        "Finish or close the other submission before trying again.",
+      );
+      setPhase("ready");
+      return result;
+    }
+    if (result.status === "blocked-pending") return result;
+    // Rows that never built were not part of the run but are still left behind
+    groupsRef.current = [
+      ...(result.groups || units),
+      ...groupsRef.current.filter((group) => group.buildError),
+    ];
+    if (
+      result.status !== "cancelled" &&
+      result.status !== "unknown" &&
+      result.status !== "submitted"
+    ) {
+      await attemptFee();
+    }
+    finishRun(result.status);
+    return result;
+  }, [
+    attemptFee,
+    chainMetadata,
+    finishRun,
+    handleBatchStage,
+    notificationAPI,
+    rebuildGroup,
+    recipient,
+    sendExitBatchTransaction,
+    updateGroup,
+    withSubmissionLock,
   ]);
 
   const handleRun = useCallback(async () => {
-    const executePlan = (plan) =>
-      executeAaExitPlan({
-        plan,
-        sendBatchTransaction: sendExitBatchTransaction,
-        updateGroup,
-        onBatchStage: handleBatchStage,
-      });
-
     const fresh = await ensureFreshPlan();
     if (!fresh.ok) return;
     const activePlan = fresh.plan;
 
+    // Combined preflight already failed at scan time: go straight to the
+    // per-item isolation run.
+    if (activePlan.autoIsolate || (activePlan.batches || []).length === 0) {
+      await runIsolated();
+      return;
+    }
+
     const result = await withSubmissionLock(async () => {
       setPhase("running");
-      return executePlan(activePlan);
+      return executeAaExitPlan({
+        plan: activePlan,
+        sendBatchTransaction: sendExitBatchTransaction,
+        updateGroup,
+        onBatchStage: handleBatchStage,
+      });
     });
 
     if (result.status === "locked") {
@@ -1370,24 +1560,30 @@ export default function AaExit() {
       return;
     }
 
+    // The combined batch moved nothing (never submitted, or reverted
+    // atomically): isolate per item automatically instead of stopping.
     if (result.status === "pre-submit-failed") {
       openNotificationWithIcon(
         notificationAPI,
-        "Transaction was not submitted",
-        "error",
+        "Combined batch did not go through — sending item by item",
+        "warning",
         [
           result.error?.message ||
-            "The wallet signed, but the UserOperation failed before submission. No automatic retry was attempted.",
+            "The combined batch failed before submission. Nothing moved; each item will now be sent on its own and broken items skipped.",
           sponsorshipHint(result.error, directMode),
         ]
           .filter(Boolean)
           .join(" "),
       );
-      setPhase("partial");
+      await runIsolated();
       return;
+    }
+    if (result.status === "success") {
+      await attemptFee();
     }
     finishRun(result.status);
   }, [
+    attemptFee,
     sendExitBatchTransaction,
     updateGroup,
     handleBatchStage,
@@ -1396,75 +1592,7 @@ export default function AaExit() {
     directMode,
     finishRun,
     notificationAPI,
-  ]);
-
-  // One signature per item instead of one for everything. The only way out when
-  // the combined batch cannot pass preflight — and because each group runs its own
-  // simulate + estimate before signing, the broken item is named by its own error
-  // and skipped rather than stopping the rest.
-  const handleRunOneAtATime = useCallback(async () => {
-    const fresh = await ensureFreshPlan();
-    if (!fresh.ok) return;
-
-    const units = groupsRef.current.filter(
-      (group) =>
-        !group.buildError &&
-        (group.txns || []).length > 0 &&
-        (!selectedUnitIds || selectedUnitIds.has(group.uniqueId)),
-    );
-    if (units.length === 0) {
-      openNotificationWithIcon(
-        notificationAPI,
-        "Nothing to send",
-        "warning",
-        "No item in the current plan has anything to move.",
-      );
-      setPhase("ready");
-      return;
-    }
-
-    const result = await withSubmissionLock(async () => {
-      setPhase("running");
-      return runAaExitGroups({
-        // Claimed rewards are not an isolation unit; materializing inserts them
-        // after the protocol groups, and runAaExitGroups rebuilds them from
-        // whichever claims actually landed
-        groups: materializeExitCandidate({ units, chainMetadata, recipient }),
-        sendBatchTransaction: sendExitBatchTransaction,
-        updateGroup,
-        rebuildGroup,
-        onBatchStage: handleBatchStage,
-        combinedAllowed: false,
-        continueOnPreSubmitFailure: true,
-      });
-    });
-
-    if (result.status === "locked") {
-      openNotificationWithIcon(
-        notificationAPI,
-        "AA Exit is already open in another tab",
-        "warning",
-        "Finish or close the other submission before trying again.",
-      );
-      setPhase("ready");
-      return;
-    }
-    if (result.status === "blocked-pending") return;
-
-    groupsRef.current = result.groups || groupsRef.current;
-    finishRun(result.status);
-  }, [
-    chainMetadata,
-    ensureFreshPlan,
-    finishRun,
-    handleBatchStage,
-    notificationAPI,
-    rebuildGroup,
-    recipient,
-    selectedUnitIds,
-    sendExitBatchTransaction,
-    updateGroup,
-    withSubmissionLock,
+    runIsolated,
   ]);
 
   const handleRetry = useCallback(
@@ -1473,6 +1601,11 @@ export default function AaExit() {
         (group) => group.uniqueId === uniqueId,
       );
       if (!slot) return;
+      // There is nothing to resend for a row that was never read: read it again
+      if (slot.buildError) {
+        await handleScan({ forceRefresh: true });
+        return;
+      }
       setRetrying(uniqueId);
       try {
         // rebuilt from fresh balances, so a row whose transactions actually
@@ -1514,12 +1647,22 @@ export default function AaExit() {
             result.error?.message || "UserOperation failed before submission.",
           );
         }
+        if (
+          result.status !== "cancelled" &&
+          result.status !== "unknown" &&
+          result.status !== "submitted" &&
+          result.status !== "pre-submit-failed"
+        ) {
+          await attemptFee();
+        }
         finishRun(result.status);
       } finally {
         setRetrying(null);
       }
     },
     [
+      attemptFee,
+      handleScan,
       rebuildGroup,
       withSubmissionLock,
       sendExitBatchTransaction,
@@ -1554,15 +1697,25 @@ export default function AaExit() {
   }
 
   const movableRows = rows.filter((row) => row.txnCount > 0);
-  const selecting = selectedUnitIds !== null;
-  const selectedCount = selectedUnitIds ? selectedUnitIds.size : 0;
   const canSubmit =
     phase === "ready" &&
     movableRows.length > 0 &&
     !!recipient &&
     !recipientError &&
     confirmed;
-  const oneAtATimeCount = selecting ? selectedCount : movableRows.length;
+  const handoffText = buildHandoffText({
+    smartAccountAddress: account.address,
+    recipient,
+    chainStatus,
+    currentChain: chainName,
+    rows,
+    untransferableTokens,
+    feeStatus,
+  });
+  const showHandoff =
+    Object.keys(chainStatus).length > 0 ||
+    phase === "done" ||
+    phase === "partial";
   const aaTransactionsUrl =
     explorerUrl && account?.address
       ? `${explorerUrl}txsAA?f=${account.address}`
@@ -1587,13 +1740,70 @@ export default function AaExit() {
               withdraw.
             </Paragraph>
             <Paragraph type="secondary" className="mb-0">
-              Nothing is unwound: liquidity stays liquidity. You receive the LP
-              and receipt tokens themselves and unwind them yourself on each
+              Nothing is unwound and no rewards are claimed: liquidity stays
+              liquidity, and unclaimed rewards stay in the protocols, credited
+              to your smart wallet — claim them first if they matter to you,
+              because your own wallet cannot claim them later. You receive the
+              LP and receipt tokens themselves and unwind them yourself on each
               protocol&apos;s own site. Only positions you actually hold
               something in are included, so a protocol you never entered costs
               nothing.
             </Paragraph>
           </Card>
+
+          {aaOn && (
+            <Card title="Exit all three chains">
+              <Paragraph type="secondary" className="mb-3">
+                Your smart wallet can hold assets on Arbitrum, Base and
+                Optimism. Exit each chain to the same destination wallet — the
+                address is remembered, and progress below is saved on this
+                device.
+              </Paragraph>
+              <div className="flex flex-col gap-2">
+                {AA_EXIT_CHAINS.map((chain) => {
+                  const entry = chainStatus[chain];
+                  const isCurrent = chain === chainName;
+                  return (
+                    <div
+                      key={chain}
+                      className="flex items-center justify-between gap-3"
+                    >
+                      <div className="flex items-center gap-2">
+                        <Text strong>{CHAIN_LABEL[chain]}</Text>
+                        {entry ? (
+                          <Tag
+                            color={
+                              entry.status === "done"
+                                ? "green"
+                                : entry.status === "empty"
+                                ? "default"
+                                : "orange"
+                            }
+                          >
+                            {CHAIN_STATUS_LABEL[entry.status] || entry.status}
+                          </Tag>
+                        ) : (
+                          <Tag>Not done yet</Tag>
+                        )}
+                        {isCurrent && <Tag color="blue">Current</Tag>}
+                      </div>
+                      <Button
+                        size="small"
+                        disabled={isCurrent || busy}
+                        onClick={() =>
+                          switchChain(
+                            CHAIN_ID_TO_CHAIN[AA_EXIT_CHAIN_IDS[chain]],
+                          )
+                        }
+                      >
+                        {entry ? "Re-check" : "Go"}
+                      </Button>
+                    </div>
+                  );
+                })}
+              </div>
+            </Card>
+          )}
 
           {initializedFromUrl && !aaOn && (
             <Alert
@@ -1824,8 +2034,8 @@ export default function AaExit() {
                     <Text strong>Direct mode — admin wallet pays gas</Text>
                     <Text type="secondary" className="block text-xs mt-1">
                       {directMode
-                        ? `Every call goes out as one admin → AA.executeBatch transaction, bypassing the Thirdweb bundler and its paymaster policy. ${AA_EXIT_GAS_PAYER_NOTE}`
-                        : "Off: the exit is submitted as a sponsored Thirdweb UserOperation, so the paymaster covers gas. Turn this on if sponsorship is rejected or the bundler will not take the batch."}
+                        ? `Every call goes out as one admin → AA.executeBatch transaction, bypassing the Thirdweb bundler and its paymaster policy. ${AA_EXIT_GAS_PAYER_NOTE} If the admin wallet holds no ETH on this chain, the same calls are retried automatically as a sponsored UserOperation so the paymaster covers gas instead of the exit getting stuck.`
+                        : "Off: the exit is submitted as a sponsored Thirdweb UserOperation, so the paymaster covers gas but the batch depends on Thirdweb's bundler and sponsorship policy. Direct mode is the default; turn it back on if sponsorship is rejected."}
                     </Text>
                   </div>
                   <Switch
@@ -1882,7 +2092,7 @@ export default function AaExit() {
                 className="mt-3"
                 checked={confirmed}
                 disabled={busy}
-                onChange={(event) => setConfirmed(event.target.checked)}
+                onChange={(event) => handleConfirm(event.target.checked)}
               >
                 <span className="text-sm">
                   I confirm this is a wallet I hold the keys to, not an exchange
@@ -1899,11 +2109,11 @@ export default function AaExit() {
                       ? "Destination changed — no new wallet scan needed"
                       : "Submission mode changed — no new wallet scan needed"
                   }
-                  description="Reconfirm the address, then use the Exit button below. The existing wallet-token snapshot will be reused and the exact batch will be dry-run again before signing."
+                  description="Reconfirm the address, then use the Exit button below, or scan again if you have already exited. The exact batch is dry-run again before signing."
                 />
               )}
               <div className="mt-3 flex items-center gap-2 flex-wrap">
-                {!exitPlanStale && (
+                {(!exitPlanStale || phase !== "ready") && (
                   <>
                     <Button
                       type="primary"
@@ -2043,7 +2253,14 @@ export default function AaExit() {
                     </Text>{" "}
                     to the protocol treasury (
                     {shortAddress(PROTOCOL_TREASURY_ADDRESS)}). Rounded down, so
-                    it is never more than ${EXIT_FEE_USD}.
+                    it is never more than ${EXIT_FEE_USD}. Charged separately
+                    after your assets have moved — if the fee transfer fails,
+                    your exit still stands.
+                    {feeStatus === "success" && " Fee paid."}
+                    {feeStatus === "failed" &&
+                      " Fee transfer failed; ~$1 stayed in the smart wallet."}
+                    {feeStatus === "skipped" &&
+                      " Fee skipped because nothing moved."}
                   </Text>
                 ) : (
                   <Text type="secondary">
@@ -2074,78 +2291,13 @@ export default function AaExit() {
                 </div>
               )}
 
-              {fullBatchError && (
-                <Alert
-                  className="mb-3"
-                  type="warning"
-                  showIcon
-                  message={`The combined ${
-                    directMode ? "executeBatch" : "UserOperation"
-                  } did not pass preflight`}
-                  description={
-                    <div className="text-sm">
-                      <p className="mb-2 break-words">{fullBatchError}</p>
-                      <p className="mb-2">
-                        Nothing was sent. Untick items below and dry-run again
-                        to find a combination that passes — the amounts are
-                        fixed at scan time, so sending the items in several
-                        batches instead would let an earlier batch move a
-                        balance a later one still expects to find.
-                      </p>
-                      <p className="mb-0">
-                        Or use &ldquo;Send one item at a time&rdquo; below: each
-                        item gets its own signature and its own preflight, so a
-                        broken one is named and skipped instead of blocking the
-                        rest. &ldquo;Dry-run each item alone&rdquo; does the
-                        same diagnosis without sending anything.
-                      </p>
-                    </div>
-                  }
-                />
-              )}
-
-              {triageResults && (
+              {autoIsolate && phase === "ready" && (
                 <Alert
                   className="mb-3"
                   type="info"
                   showIcon
-                  message={
-                    triageResults.every((item) => item.aloneOk)
-                      ? "Every item passes on its own"
-                      : `${
-                          triageResults.filter((item) => !item.aloneOk).length
-                        } item(s) cannot be handed over at all`
-                  }
-                  description={
-                    <div className="text-sm">
-                      {triageResults.every((item) => item.aloneOk) ? (
-                        <p className="mb-0">
-                          No single item is broken, so the combined batch fails
-                          because the items clash — two of them want the same
-                          balance, or the batch as a whole is over a gas/size
-                          limit. Untick one of the items sharing an asset below.
-                        </p>
-                      ) : (
-                        <p className="mb-0">
-                          Untick the ✋ items below; the rest can still exit
-                          together.
-                        </p>
-                      )}
-                      {sharedAssets.length > 0 && (
-                        <div className="mt-2 text-xs">
-                          <Text strong className="text-xs">
-                            Positions sharing one asset
-                          </Text>
-                          {sharedAssets.map((asset) => (
-                            <div key={asset.address} className="break-all">
-                              {shortAddress(asset.address)}:{" "}
-                              {asset.labels.join(", ")}
-                            </div>
-                          ))}
-                        </div>
-                      )}
-                    </div>
-                  }
+                  message="Items will be sent one at a time"
+                  description="The combined batch did not pass its dry run, so Exit will submit each item on its own automatically. An item that still fails is skipped with its reason shown below, and everything else still exits. You do not need to pick anything."
                 />
               )}
 
@@ -2190,111 +2342,74 @@ export default function AaExit() {
               )}
 
               <div>
-                {rows.map((row) => {
-                  const triage = triageResults?.find(
-                    (item) => item.uniqueId === row.uniqueId,
-                  );
-                  return (
-                    <ResultRow
-                      key={row.uniqueId}
-                      row={
-                        triage && !triage.aloneOk
-                          ? {
-                              ...row,
-                              note: `✋ Fails on its own: ${triage.message}`,
-                            }
-                          : row
-                      }
-                      explorerUrl={explorerUrl}
-                      smartAccountAddress={account.address}
-                      disabled={busy || retrying !== null}
-                      onRetry={() => handleRetry(row.uniqueId)}
-                      selectable={selecting}
-                      selected={!!selectedUnitIds?.has(row.uniqueId)}
-                      onSelect={handleSelectUnit}
-                    />
-                  );
-                })}
+                {rows.map((row) => (
+                  <ResultRow
+                    key={row.uniqueId}
+                    row={row}
+                    explorerUrl={explorerUrl}
+                    smartAccountAddress={account.address}
+                    disabled={
+                      busy || retrying !== null || !confirmed || exitPlanStale
+                    }
+                    onRetry={() => handleRetry(row.uniqueId)}
+                  />
+                ))}
               </div>
-
-              {selecting && (
-                <div className="mt-4 flex items-center gap-2 flex-wrap">
-                  <Button
-                    disabled={selectedCount === 0 || phase !== "ready"}
-                    loading={phase === "scanning"}
-                    onClick={() => handleScan({ selection: selectedUnitIds })}
-                  >
-                    Dry-run {selectedCount} selected
-                  </Button>
-                  <Button
-                    disabled={phase !== "ready"}
-                    loading={triageRunning}
-                    onClick={handleTriage}
-                  >
-                    Dry-run each item alone
-                  </Button>
-                </div>
-              )}
 
               {/* Only a fresh scan may be run wholesale: after a run, rows that
                 succeeded are done, and re-sending them would ask for balances
                 that have already left the wallet. Individual rows retry above. */}
-              <div className="mt-4 grid grid-cols-1 sm:grid-cols-2 gap-2">
+              <div className="mt-4">
                 <Button
                   danger
                   type="primary"
+                  block
                   loading={phase === "running" && retrying === null}
-                  disabled={
-                    !canSubmit ||
-                    // Nothing passed preflight, so there is no batch to sign
-                    (planRef.current?.batches || []).length === 0
-                  }
+                  disabled={!canSubmit}
                   onClick={handleRun}
                 >
-                  {selecting
-                    ? `Exit ${selectedCount} selected on ${
+                  {autoIsolate
+                    ? `Exit everything on ${
                         CHAIN_LABEL[chainName] || chainName
-                      }`
+                      } (one item at a time)`
                     : `Exit everything on ${
                         CHAIN_LABEL[chainName] || chainName
                       }`}
                 </Button>
-                {/* Deliberately does not require a passing plan: a combined batch
-                  that cannot preflight is exactly when this is the only way out */}
-                <Button
-                  danger
-                  loading={phase === "running" && retrying === null}
-                  disabled={!canSubmit}
-                  onClick={handleRunOneAtATime}
-                >
-                  Send one item at a time ({oneAtATimeCount} signature
-                  {oneAtATimeCount === 1 ? "" : "s"})
-                </Button>
               </div>
 
               <Paragraph type="secondary" className="text-xs mt-2 mb-0">
-                One item at a time asks for a signature per row: each position
-                keeps its own approve → unstake → transfer atomic, loose wallet
-                tokens still go ten to a transaction, and an item that fails its
-                own preflight is marked with the real reason and skipped instead
-                of stopping the rest.
+                Exit first tries one combined batch. If that cannot pass its dry
+                run — or fails before anything moves — it automatically sends
+                each item on its own, then transaction by transaction, skipping
+                anything that still fails and reporting it below. Reward claims
+                are never attempted: unclaimed rewards stay in the protocols,
+                credited to the smart wallet. Amounts are fixed when you scan,
+                so a little dust can stay behind.
               </Paragraph>
+            </Card>
+          )}
 
-              <Paragraph type="secondary" className="text-xs mt-3 mb-0">
-                Scan dry-runs the exact fixed calldata without broadcasting it.
-                Immediately before you sign,{" "}
-                {directMode
-                  ? "the deployed AA, admin permission, chain, gas limit and admin ETH balance are checked again"
-                  : "only the nonce, gas estimates and sponsorship envelope are refreshed"}
-                . Everything goes out as one atomic batch — either all of it
-                lands or none of it does. A batch that cannot pass preflight is
-                never split automatically, because the amounts are fixed at scan
-                time and an earlier batch would move balances a later one still
-                expects; untick items instead. Claimed-reward transfers are
-                rebuilt only from the protocol groups still in the batch.
-                Amounts are fixed when you scan, so a little dust can stay
-                behind.
+          {showHandoff && (
+            <Card title="Handoff — what happens next">
+              <Paragraph type="secondary">
+                Everything that could move now sits in your own wallet as raw LP
+                / receipt / NFT tokens. This page does no swaps and no unwinding
+                on purpose. From here it is your call: convert back to fiat,
+                keep investing safely, or just leave the tokens as they are.
+                Copy the summary below to your own AI and ask it to walk you
+                through whichever path you choose, step by step.
               </Paragraph>
+              <Input.TextArea
+                readOnly
+                autoSize={{ minRows: 8, maxRows: 20 }}
+                value={handoffText}
+              />
+              <div className="mt-2">
+                <Text copyable={{ text: handoffText }}>
+                  Copy handoff summary
+                </Text>
+              </div>
             </Card>
           )}
         </div>
