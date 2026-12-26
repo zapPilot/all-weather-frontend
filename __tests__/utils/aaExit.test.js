@@ -16,6 +16,7 @@ import {
   collectExitProtocols,
   createPendingAaExitDirectTransaction,
   aaExitPendingUserOpAction,
+  calledAddressesOf,
   clearAaExitPreflightCache,
   clearAaExitWalletTokenCache,
   isAaExitComplete,
@@ -676,6 +677,42 @@ describe("preflightWalletTokens when the RPC misbehaves", () => {
     });
     expect(result.walletTokens).toEqual([]);
   });
+});
+
+describe("calledAddressesOf", () => {
+  // A Convex reward pool is both the contract unstaking calls and the receipt
+  // token the wallet lists
+  it("collects the contracts protocol groups call, skipping broken groups", async () => {
+    const result = await calledAddressesOf([
+      {
+        txns: [{ to: "0xAbC" }, { to: async () => "0xDeF" }],
+        buildError: null,
+      },
+      { txns: [{ to: "0x123" }], buildError: "boom" },
+    ]);
+    expect(result).toEqual(new Set(["0xabc", "0xdef"]));
+  });
+});
+
+it("drops a token whose transfer reverts without a reason", async () => {
+  const provider = {
+    call: vi
+      .fn()
+      .mockResolvedValueOnce(
+        ethers.utils.defaultAbiCoder.encode(["uint256"], [1]),
+      )
+      .mockResolvedValueOnce("0x"),
+    estimateGas: vi.fn().mockRejectedValue(new Error("execution reverted")),
+  };
+  const result = await preflightWalletTokens({
+    walletTokens: [token({ id: USDC_ARB, price: 0, amount: "1" })],
+    owner: "0xd33668a245da0D1d00e9e651F93939da09B4Fd9d",
+    recipient: RECIPIENT,
+    chainName: "arbitrum",
+    provider,
+  });
+  expect(result.walletTokens).toEqual([]);
+  expect(result.untransferableTokens).toHaveLength(1);
 });
 
 describe("isAaExitComplete", () => {

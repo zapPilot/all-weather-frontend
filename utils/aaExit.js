@@ -1019,6 +1019,19 @@ export async function preflightWalletTokens({
           },
           retryDelayMs,
         );
+        // ethers hands back revert data instead of throwing, and a revert with
+        // no reason looks exactly like a silent success. Gas estimation does
+        // throw, so it settles which of the two this was.
+        if (!transferResult || transferResult === "0x") {
+          await rpc.estimateGas?.({
+            from: owner,
+            to: address,
+            data: ERC20_EXIT_INTERFACE.encodeFunctionData("transfer", [
+              recipient,
+              balance,
+            ]),
+          });
+        }
         // Some legacy ERC20s return no data on success. When a token does return
         // the standard bool, false is still a failed transfer even without a
         // revert and must not be admitted to the atomic batch.
@@ -1272,6 +1285,22 @@ export async function buildProtocolGroups({
     });
   });
   return groups;
+}
+
+/**
+ * Contracts the protocol groups call into. Some are themselves ERC20s the wallet
+ * lists as a token (a Convex reward pool is its own staking receipt): unstaking
+ * burns them, so sweeping them as well asks for a balance that no longer exists
+ * and reverts the whole batch.
+ */
+export async function calledAddressesOf(protocolGroups) {
+  const targets = await Promise.all(
+    protocolGroups
+      .filter((group) => !group.buildError)
+      .flatMap((group) => group.txns.flat(Infinity))
+      .map((txn) => resolvePromisedValue(txn?.to)),
+  );
+  return new Set(targets.filter(Boolean).map((to) => to.toLowerCase()));
 }
 
 /**
@@ -1878,7 +1907,10 @@ export async function scanAaExit({
             : null,
       }),
   });
-  const excludeAddresses = sweptAddressesOf(protocolGroups);
+  const excludeAddresses = new Set([
+    ...sweptAddressesOf(protocolGroups),
+    ...(await calledAddressesOf(protocolGroups)),
+  ]);
 
   let walletTokens = [];
   let walletScanError = null;
