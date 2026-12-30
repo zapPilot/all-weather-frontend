@@ -74,6 +74,8 @@ import {
   EMERGENCY_EXIT_FAILURE_KIND,
 } from "../../utils/emergencyExitExecution";
 import logger from "../../utils/logger";
+import { buildAgentHandoffText } from "../../utils/aaExitAgentHandoff";
+import AgentHandoffCard from "../../components/aaExit/AgentHandoffCard";
 
 const { Title, Text, Paragraph } = Typography;
 
@@ -1673,6 +1675,21 @@ export default function AaExit() {
     ],
   );
 
+  // useAdminWallet falls back to the active wallet, so an "admin" equal to the
+  // smart wallet is not one
+  const adminAddress = adminWallet?.getAccount()?.address;
+  const agentHandoffText = buildAgentHandoffText({
+    smartAccountAddress: aaOn ? account?.address : undefined,
+    adminAddress:
+      aaOn && adminAddress?.toLowerCase() !== account?.address?.toLowerCase()
+        ? adminAddress
+        : undefined,
+    recipient: account && aaOn && !recipientError ? recipient : undefined,
+    chainStatus: account ? chainStatus : {},
+    feeUsd: EXIT_FEE_USD,
+    treasuryAddress: PROTOCOL_TREASURY_ADDRESS,
+  });
+
   if (!account) {
     return (
       <BasePage chainId={activeChain} switchChain={switchChain}>
@@ -1681,7 +1698,7 @@ export default function AaExit() {
             this page paints its own light surface the way the other standalone
             rescue pages do */}
         <div className={PAGE_SURFACE}>
-          <div className="max-w-2xl mx-auto px-4 py-8">
+          <div className="max-w-2xl mx-auto px-4 py-8 flex flex-col gap-4">
             <Card className="text-center">
               <ExclamationTriangleIcon className="h-14 w-14 text-amber-500 mx-auto mb-4" />
               <Title level={4}>Connect your wallet</Title>
@@ -1690,6 +1707,7 @@ export default function AaExit() {
                 holds.
               </Paragraph>
             </Card>
+            <AgentHandoffCard text={agentHandoffText} />
           </div>
         </div>
       </BasePage>
@@ -1750,6 +1768,8 @@ export default function AaExit() {
               nothing.
             </Paragraph>
           </Card>
+
+          <AgentHandoffCard text={agentHandoffText} />
 
           {aaOn && (
             <Card title="Exit all three chains">
